@@ -477,7 +477,7 @@ function installClockedTimers(clock: {
   type Arm = { readonly handle: object; fn: () => void; fireAt: number };
   const arms: Arm[] = [];
   const setSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
-    fn: TimerHandler,
+    fn: Parameters<typeof globalThis.setTimeout>[0],
     ms?: number,
   ) => {
     const handle = { id: arms.length + 1 };
