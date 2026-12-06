@@ -1,0 +1,15 @@
+packages:
+  - 'packages/node-repl'
+allowBuilds:
+  '@qwen-code/cua-sdk': true
+  esbuild: true
+  msw: true
+overrides:
+  qs: '6.17.1'
+  fast-uri: '3.1.9'
+  ip-address: '10.7.4'
+  hono: '4.13.18'
+  '@hono/node-server@2': '2.1.7'
+  body-parser: '2.4.0'
+  'express-rate-limit@8': '8.7.2'
+  proxy-addr: '2.0.8'

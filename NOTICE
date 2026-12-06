@@ -1,0 +1,40 @@
+node-repl-io
+
+This repository derives from the Node REPL MCP server in Qwen Code, originally
+adapted from the v0.26.0 lineage (ac97ce7) and carried forward to upstream commit
+744a0f75cb865c4901408424853e8b9ccf2644b6.
+
+Upstream: https://github.com/QwenLM/qwen-code
+License: Apache-2.0. The LICENSE files and upstream copyright notices apply.
+
+hypnwtyk developed the managed I/O subsystem and native worker in 2026 and
+adapted the server for this standalone repository. The CUA SDK and Browser Use
+come from Qwen Code as dependencies under their own package notices.
+
+Modified by hypnwtyk, 2026. This notice applies to each file listed below.
+
+.gitattributes
+.gitignore
+.prettierignore
+package.json
+packages/node-repl/build.mjs
+packages/node-repl/package.json
+packages/node-repl/README.md
+packages/node-repl/scripts/verify-package.mjs
+packages/node-repl/src/cell-transform.test.ts
+packages/node-repl/src/desktop-relay/cli.posix.test.ts
+packages/node-repl/src/desktop-relay/launchd.test.ts
+packages/node-repl/src/desktop-relay/runtime.posix.test.ts
+packages/node-repl/src/kernel-manager.test.ts
+packages/node-repl/src/kernel-manager.ts
+packages/node-repl/src/mcp-server.test.ts
+packages/node-repl/src/mcp-server.ts
+packages/node-repl/src/node-repl.napi.test.ts
+packages/node-repl/src/output-adapter.test.ts
+packages/node-repl/src/protocol.ts
+packages/node-repl/src/runtime/kernel.mjs
+packages/node-repl/src/runtime/module-loader.mjs
+packages/node-repl/vitest.config.ts
+pnpm-lock.yaml
+pnpm-workspace.yaml
+README.md
