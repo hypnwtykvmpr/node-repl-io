@@ -55,6 +55,9 @@ importers:
       '@types/ws':
         specifier: ^8.5.0
         version: 8.18.1
+      esbuild:
+        specifier: ^0.25.0
+        version: 0.25.12
       node-gyp:
         specifier: ^12.1.0
         version: 12.4.0

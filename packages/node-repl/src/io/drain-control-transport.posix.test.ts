@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { build } from 'esbuild';
 import { afterEach, expect, it } from 'vitest';
 import {
   DRAIN_CONTROL_DIRECTORY,
@@ -271,22 +272,15 @@ it('a fresh broker binds with the fixed name occupied and a separate client comp
     // the child has no transpiler of its own.
     const driverDir = await tempDir();
     const bundlePath = path.join(driverDir, 'transport-bundle.mjs');
-    const { execFileSync } = await import('node:child_process');
-    execFileSync(
-      process.platform === 'win32' ? 'npx.cmd' : 'npx',
-      [
-        'esbuild',
-        'src/io/drain-control-transport.ts',
-        '--bundle',
-        '--format=esm',
-        '--platform=node',
-        `--outfile=${bundlePath}`,
+    await build({
+      entryPoints: [
+        fileURLToPath(new URL('./drain-control-transport.ts', import.meta.url)),
       ],
-      {
-        cwd: fileURLToPath(new URL('../..', import.meta.url)),
-        stdio: 'pipe',
-      },
-    );
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile: bundlePath,
+    });
     const driverPath = path.join(driverDir, 'client-driver.mjs');
     const driverSource = [
       'import { readDrainControlEndpoint, callDrainControlEndpoint } from ' +
