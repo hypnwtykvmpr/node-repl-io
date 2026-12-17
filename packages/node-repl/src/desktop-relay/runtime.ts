@@ -22,6 +22,7 @@ import {
 import {
   serveConnection,
   type ConnectRequest,
+  type ConsentCooldown,
   type RelayRecord,
   type RelayRecordPhase,
 } from './agent.js';
@@ -32,6 +33,14 @@ import { McpChildRelay, type ChildChannel } from './mcp-child-relay.js';
 /** `dist/index.js`: started without arguments it is the plain node_repl server. */
 export function nodeReplEntry(): string {
   return fileURLToPath(new URL('../index.js', import.meta.url));
+}
+
+/**
+ * The package directory this relay runs from. Installing it, rather than an
+ * npm name, keeps the relay on this build: the npm name belongs to upstream.
+ */
+export function packageRoot(): string {
+  return fileURLToPath(new URL('../../', import.meta.url));
 }
 
 export function packageVersion(): string {
@@ -162,6 +171,49 @@ export function createRecordStore(home: string): RecordStore {
   };
 }
 
+export interface ConsentCooldownStore {
+  read(): ConsentCooldown | undefined;
+  write(cooldown: ConsentCooldown | undefined): void;
+}
+
+function isInstant(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
+}
+
+export function createConsentCooldownStore(home: string): ConsentCooldownStore {
+  const file = path.join(home, 'consent-cooldown.json');
+  return {
+    read: () => {
+      let value: Partial<ConsentCooldown> | null;
+      try {
+        value = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof value;
+      } catch {
+        return undefined;
+      }
+      return value !== null &&
+        typeof value === 'object' &&
+        Number.isSafeInteger(value.denials) &&
+        (value.denials ?? 0) >= 1 &&
+        isInstant(value.lastDeniedAt) &&
+        isInstant(value.until)
+        ? (value as ConsentCooldown)
+        : undefined;
+    },
+    write: (cooldown) => {
+      if (cooldown === undefined) {
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      fs.mkdirSync(home, { recursive: true });
+      const temporary = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, `${JSON.stringify(cooldown, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      fs.renameSync(temporary, file);
+    },
+  };
+}
+
 export function ownsRelayProcess(
   pid: number,
   processIdentity: string,
@@ -277,6 +329,7 @@ export async function runAgent(home: string): Promise<void> {
   // this path writes to stdout, so the socket carries only the reply.
   const socket = new net.Socket({ fd: 0, readable: true, writable: true });
   const store = createRecordStore(home);
+  const cooldowns = createConsentCooldownStore(home);
   const processIdentity = `qwen-desktop-relay-${randomBytes(8).toString('hex')}`;
   process.title = processIdentity;
   await serveConnection(socket, {
@@ -289,6 +342,8 @@ export async function runAgent(home: string): Promise<void> {
       askConsent: (message) => askConsent(message),
       readRecord: store.read,
       writeRecord: store.write,
+      readConsentCooldown: cooldowns.read,
+      writeConsentCooldown: cooldowns.write,
       ownsProcess: ownsRelayProcess,
       terminate: (pid) => {
         try {

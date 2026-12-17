@@ -6,6 +6,12 @@
 
 import { StringDecoder } from 'node:string_decoder';
 
+import type {
+  ManagedIoExecOptions,
+  ManagedIoRequest,
+  ManagedIoResult,
+} from './io/kernel-io-contract.js';
+
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
 /** Bounded delivery facts, independent of raw/model text retention. */
@@ -44,6 +50,9 @@ export function mergeAdvisories(
   };
 }
 
+/** Distinct dropped tags one kernel or host retains; the newest win. */
+export const MAX_DROPPED_TAGS = 64;
+
 /** Internal delivery feedback; never included in model-facing content. */
 export interface NodeReplOutputTag {
   source: 'cua.state';
@@ -76,6 +85,8 @@ export interface NodeReplModuleRoot {
 export interface InitMessage {
   type: 'init';
   preloadCua?: boolean;
+  /** Admit Computer Use through the desktop lease; omitted keeps the legacy ungated facade. */
+  desktopLease?: boolean;
   generation: number;
   cwd: string;
   homeDir: string;
@@ -97,6 +108,8 @@ export interface ExecMessage {
     exportName: string;
   }>;
   snapshotExportName: string;
+  /** Managed-I/O negotiation for this cell only. Omitted keeps the legacy kernel. */
+  io?: ManagedIoExecOptions;
 }
 
 export interface CancelMessage {
@@ -119,7 +132,8 @@ export type HostToKernelMessage =
   | ExecMessage
   | CancelMessage
   | AddModuleRootMessage
-  | ShutdownMessage;
+  | ShutdownMessage
+  | ManagedIoResult;
 
 export interface ReadyMessage {
   type: 'ready';
@@ -146,6 +160,13 @@ export interface ImageMessage {
   tag?: NodeReplOutputTag;
 }
 
+/** Last valid kernel usage observation. openHandles stays null until an owned native source exists. */
+export interface KernelResourceUsageObservation {
+  rssBytes: number;
+  cpuMs: number;
+  openHandles: null;
+}
+
 export interface ExecResultMessage {
   type: 'execResult';
   execId: string;
@@ -159,6 +180,8 @@ export interface ExecResultMessage {
   errorStack?: string;
   errorCode?: string;
   errorDetails?: string;
+  /** Optional usage sampled once by the owning kernel at this execution boundary. */
+  usage?: KernelResourceUsageObservation;
 }
 
 export interface AddModuleRootResultMessage {
@@ -179,7 +202,8 @@ export type KernelToHostMessage =
   | ImageMessage
   | ExecResultMessage
   | AddModuleRootResultMessage
-  | FatalMessage;
+  | FatalMessage
+  | ManagedIoRequest;
 
 export function encodeFrame(message: object): string {
   const line = JSON.stringify(message);

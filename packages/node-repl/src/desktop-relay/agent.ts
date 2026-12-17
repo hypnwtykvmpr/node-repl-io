@@ -15,6 +15,11 @@
 import type { Duplex } from 'node:stream';
 import type { WorkspaceSelector } from './acp-relay.js';
 import {
+  CONSENT_COOLDOWN_BASE_MS,
+  CONSENT_COOLDOWN_MAX_MS,
+  CONSENT_DENIAL_MEMORY_MS,
+} from './constants.js';
+import {
   formatHttpResponse,
   looksLikeHttp,
   parseHttpRequest,
@@ -48,6 +53,15 @@ export interface ConnectRequest {
   workspace?: WorkspaceSelector;
 }
 
+/** Kept on disk because each connection is served by a new process. */
+export interface ConsentCooldown {
+  /** Consecutive denials that escalated this cooldown. */
+  denials: number;
+  lastDeniedAt: string;
+  /** No dialog opens before this instant. */
+  until: string;
+}
+
 export interface AgentContext {
   port: number;
   version: string;
@@ -58,6 +72,9 @@ export interface AgentContext {
   askConsent(message: string): Promise<boolean>;
   readRecord(): RelayRecord | undefined;
   writeRecord(record: RelayRecord): void;
+  readConsentCooldown(): ConsentCooldown | undefined;
+  /** `undefined` clears it. */
+  writeConsentCooldown(cooldown: ConsentCooldown | undefined): void;
   ownsProcess(pid: number, processIdentity: string): boolean;
   terminate(pid: number): void;
   /** Runs an approved relay until it ends. */
@@ -197,6 +214,43 @@ export function consentMessage(
   return lines.join('\n');
 }
 
+function clock(ctx: AgentContext): number {
+  return (ctx.now?.() ?? new Date()).getTime();
+}
+
+function cooldownRemainingMs(
+  cooldown: ConsentCooldown | undefined,
+  now: number,
+): number {
+  if (cooldown === undefined) return 0;
+  const remaining = Date.parse(cooldown.until) - now;
+  // Further ahead than any cooldown can reach means the clock went back.
+  return remaining > 0 && remaining <= CONSENT_COOLDOWN_MAX_MS ? remaining : 0;
+}
+
+function nextCooldown(
+  previous: ConsentCooldown | undefined,
+  deniedAt: number,
+): ConsentCooldown {
+  const sinceLast =
+    previous === undefined ? NaN : deniedAt - Date.parse(previous.lastDeniedAt);
+  const denials =
+    previous !== undefined &&
+    sinceLast >= 0 &&
+    sinceLast < CONSENT_DENIAL_MEMORY_MS
+      ? previous.denials + 1
+      : 1;
+  const wait = Math.min(
+    CONSENT_COOLDOWN_BASE_MS * 2 ** (denials - 1),
+    CONSENT_COOLDOWN_MAX_MS,
+  );
+  return {
+    denials,
+    lastDeniedAt: new Date(deniedAt).toISOString(),
+    until: new Date(deniedAt + wait).toISOString(),
+  };
+}
+
 function currentRecord(ctx: AgentContext): RelayRecord | undefined {
   const record = ctx.readRecord();
   if (record === undefined) return undefined;
@@ -283,7 +337,31 @@ export async function handleHttpRequest(
     try {
       if (signal?.aborted)
         return json(409, cors, { ok: false, code: 'cancelled' });
-      if (!(await ctx.askConsent(consentMessage(origin, parsed)))) {
+      const cooldown = ctx.readConsentCooldown();
+      const waitMs = cooldownRemainingMs(cooldown, clock(ctx));
+      if (waitMs > 0) {
+        const retryAfterSeconds = Math.ceil(waitMs / 1000);
+        return json(
+          429,
+          { ...cors, 'retry-after': String(retryAfterSeconds) },
+          {
+            ok: false,
+            code: 'consent_cooldown',
+            message:
+              'This computer recently declined a connection. Try again later.',
+            retryAfterSeconds,
+          },
+        );
+      }
+      const allowed = await ctx.askConsent(consentMessage(origin, parsed));
+      try {
+        ctx.writeConsentCooldown(
+          allowed ? undefined : nextCooldown(cooldown, clock(ctx)),
+        );
+      } catch {
+        // The answer stands; only the pause before the next dialog is lost.
+      }
+      if (!allowed) {
         return json(403, cors, { ok: false, code: 'denied' });
       }
       if (signal?.aborted) {

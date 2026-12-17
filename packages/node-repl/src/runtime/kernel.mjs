@@ -7,10 +7,11 @@
 import vm from 'node:vm';
 import fs from 'node:fs';
 import process from 'node:process';
+import { execFile } from 'node:child_process';
 import v8 from 'node:v8';
 import { Buffer } from 'node:buffer';
 import { StringDecoder } from 'node:string_decoder';
-import { webcrypto } from 'node:crypto';
+import { webcrypto, randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import path from 'node:path';
 import { URL, URLSearchParams, fileURLToPath } from 'node:url';
@@ -23,19 +24,403 @@ import {
 import {
   setTimeout as hostSetTimeout,
   setInterval as hostSetInterval,
+  setImmediate as hostSetImmediate,
   clearTimeout as hostClearTimeout,
   clearInterval as hostClearInterval,
+  clearImmediate as hostClearImmediate,
 } from 'node:timers';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createModuleLoader } from './module-loader.mjs';
+import { createManagedIo, setCurrentManagedIo } from './managed-io.mjs';
+import { createManagedIoFacade } from './managed-io-facade.mjs';
+import { createDesktopHost, gateCua } from './desktop-host.mjs';
+
+const desktopHost = createDesktopHost(send, undefined, desktopError);
+
+/** One bounded request/reply pair for the read-only process snapshot. */
+const processTreePending = new Map();
+let processTreeSequence = 0;
+function callProcessTree(spec) {
+  const callId = String(processTreeSequence++);
+  return new Promise((resolve, reject) => {
+    processTreePending.set(callId, { resolve, reject });
+    try {
+      send({
+        type: 'processTreeCall',
+        callId,
+        payload: JSON.stringify(spec === undefined ? {} : spec),
+      });
+    } catch (error) {
+      processTreePending.delete(callId);
+      reject(error);
+    }
+  });
+}
 
 const protocolOutput = fs.createWriteStream(null, { fd: 3 });
 const protocolInput = fs.createReadStream(null, { fd: 4 });
 const asyncContext = new AsyncLocalStorage();
 
+const rawHostPromiseThen = Promise.prototype.then;
+const rawHostPromiseResolve = Promise.resolve;
+const rawHostPromiseAll = Promise.all;
+const rawHostPromiseAllSettled = Promise.allSettled;
+const rawHostPromiseRace = Promise.race;
+const rawHostPromiseAny = Promise.any;
+const rawEventTargetAddEventListener =
+  globalThis.EventTarget.prototype.addEventListener;
+const rawEventTargetRemoveEventListener =
+  globalThis.EventTarget.prototype.removeEventListener;
+const hostNeverSettlingPromise = new Promise(() => {});
+
+let nextHookReactionId = 1;
+const hookReactionsById = new Map();
+const hookReactionByPromise = new WeakMap();
+const admittedHookPromises = new WeakSet();
+let nextHookCombinatorId = 1;
+const activeHookCombinators = new Map();
+
+function registerHookReaction(sourcePromise) {
+  const store = asyncContext.getStore();
+  if (store?.cellEndHook !== true) return 0;
+  const sourceObject =
+    sourcePromise !== null &&
+    (typeof sourcePromise === 'object' || typeof sourcePromise === 'function')
+      ? sourcePromise
+      : null;
+  const id = nextHookReactionId++;
+  const meta = {
+    scope: store,
+    source: sourceObject,
+    derived: null,
+    deps: new Set(),
+    sources: new Set(),
+    barrierAdmitted:
+      sourceObject !== null && admittedHookPromises.has(sourceObject),
+  };
+  if (sourceObject !== null) {
+    const parent = hookReactionByPromise.get(sourceObject);
+    if (parent !== undefined) meta.deps.add(parent);
+  }
+  for (const entry of activeHookCombinators.values()) {
+    entry.deps.add(meta);
+  }
+  hookReactionsById.set(id, meta);
+  store.onSettle?.add(() => {
+    hookReactionsById.delete(id);
+  });
+  return id;
+}
+
+function bindHookReactionPromise(id, derivedPromise) {
+  const meta = hookReactionsById.get(id);
+  if (
+    meta !== undefined &&
+    derivedPromise !== null &&
+    (typeof derivedPromise === 'object' || typeof derivedPromise === 'function')
+  ) {
+    meta.derived = derivedPromise;
+    hookReactionByPromise.set(derivedPromise, meta);
+    if (meta.barrierAdmitted) {
+      admittedHookPromises.add(derivedPromise);
+    }
+  }
+}
+
+function canRunHookReaction(id) {
+  const meta = hookReactionsById.get(id);
+  if (meta === undefined) return false;
+  return Boolean(
+    meta.scope.hookActive || (meta.barrierAdmitted && !meta.scope.cellSettled),
+  );
+}
+
+function beginHookCombinator() {
+  const store = asyncContext.getStore();
+  if (store?.cellEndHook !== true) return 0;
+  const id = nextHookCombinatorId++;
+  activeHookCombinators.set(id, {
+    scope: store,
+    deps: new Set(),
+    sources: new Set(),
+  });
+  return id;
+}
+
+function recordActiveHookCombinatorSource(item, resolvedPromise) {
+  if (activeHookCombinators.size === 0) return;
+  const itemObj =
+    item !== null && (typeof item === 'object' || typeof item === 'function')
+      ? item
+      : null;
+  const resolvedObj =
+    resolvedPromise !== null &&
+    (typeof resolvedPromise === 'object' ||
+      typeof resolvedPromise === 'function')
+      ? resolvedPromise
+      : null;
+  for (const entry of activeHookCombinators.values()) {
+    if (itemObj !== null) {
+      entry.sources.add(itemObj);
+      const itemMeta = hookReactionByPromise.get(itemObj);
+      if (itemMeta !== undefined) entry.deps.add(itemMeta);
+    }
+    if (resolvedObj !== null) {
+      entry.sources.add(resolvedObj);
+      const resolvedMeta = hookReactionByPromise.get(resolvedObj);
+      if (resolvedMeta !== undefined) entry.deps.add(resolvedMeta);
+    }
+  }
+}
+
+function endHookCombinator(id, combinedPromise) {
+  const entry = activeHookCombinators.get(id);
+  activeHookCombinators.delete(id);
+  if (
+    entry !== undefined &&
+    combinedPromise !== null &&
+    (typeof combinedPromise === 'object' ||
+      typeof combinedPromise === 'function')
+  ) {
+    hookReactionByPromise.set(combinedPromise, {
+      scope: entry.scope,
+      source: null,
+      derived: combinedPromise,
+      deps: entry.deps,
+      sources: entry.sources,
+      barrierAdmitted: false,
+    });
+  }
+}
+
+function admitHookBarrier(value) {
+  if (
+    value === null ||
+    (typeof value !== 'object' && typeof value !== 'function')
+  ) {
+    return;
+  }
+  const promiseQueue = [value];
+  const visitedPromises = new Set();
+  const metaStack = [];
+  const visitedMeta = new Set();
+  while (promiseQueue.length > 0 || metaStack.length > 0) {
+    while (promiseQueue.length > 0) {
+      const candidate = promiseQueue.pop();
+      if (visitedPromises.has(candidate)) continue;
+      visitedPromises.add(candidate);
+      admittedHookPromises.add(candidate);
+      const found = hookReactionByPromise.get(candidate);
+      if (found !== undefined && !visitedMeta.has(found)) {
+        metaStack.push(found);
+      }
+    }
+    while (metaStack.length > 0) {
+      const current = metaStack.pop();
+      if (visitedMeta.has(current)) continue;
+      visitedMeta.add(current);
+      current.barrierAdmitted = true;
+      if (current.source !== null) promiseQueue.push(current.source);
+      if (current.derived !== null) promiseQueue.push(current.derived);
+      for (const src of current.sources) promiseQueue.push(src);
+      for (const dep of current.deps) {
+        if (!visitedMeta.has(dep)) metaStack.push(dep);
+      }
+    }
+  }
+}
+
+Object.defineProperty(Promise.prototype, 'then', {
+  value: function then(onFulfilled, onRejected) {
+    const reactionId = registerHookReaction(this);
+    if (reactionId === 0) {
+      return Reflect.apply(rawHostPromiseThen, this, [onFulfilled, onRejected]);
+    }
+    const wrapReaction = (fn) => {
+      if (typeof fn !== 'function') return fn;
+      return function guardedHostHookReaction(...args) {
+        if (!canRunHookReaction(reactionId)) return hostNeverSettlingPromise;
+        return Reflect.apply(fn, this, args);
+      };
+    };
+    const derived = Reflect.apply(rawHostPromiseThen, this, [
+      wrapReaction(onFulfilled),
+      wrapReaction(onRejected),
+    ]);
+    bindHookReactionPromise(reactionId, derived);
+    return derived;
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+Object.defineProperty(Promise, 'resolve', {
+  value: {
+    resolve(value) {
+      const resolved = Reflect.apply(rawHostPromiseResolve, this, [value]);
+      recordActiveHookCombinatorSource(value, resolved);
+      return resolved;
+    },
+  }.resolve,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+for (const [name, rawCombinator] of [
+  ['all', rawHostPromiseAll],
+  ['allSettled', rawHostPromiseAllSettled],
+  ['race', rawHostPromiseRace],
+  ['any', rawHostPromiseAny],
+]) {
+  Object.defineProperty(Promise, name, {
+    value: {
+      [name](iterable) {
+        const combinatorId = beginHookCombinator();
+        if (combinatorId === 0) {
+          return Reflect.apply(rawCombinator, this, [iterable]);
+        }
+        let result;
+        try {
+          result = Reflect.apply(rawCombinator, this, [iterable]);
+        } finally {
+          endHookCombinator(combinatorId, result);
+        }
+        return result;
+      },
+    }[name],
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+const hookEventTargetWrappers = new WeakMap();
+
+function eventListenerSlotKey(type, options) {
+  const capture =
+    typeof options === 'boolean' ? options : Boolean(options?.capture);
+  return `${capture ? '1' : '0'}:${String(type)}`;
+}
+
+Object.defineProperty(globalThis.EventTarget.prototype, 'addEventListener', {
+  value: function addEventListener(type, listener, options) {
+    const store = asyncContext.getStore();
+    if (
+      store?.cellEndHook !== true ||
+      listener === null ||
+      listener === undefined ||
+      (typeof listener !== 'function' && typeof listener !== 'object')
+    ) {
+      return Reflect.apply(rawEventTargetAddEventListener, this, [
+        type,
+        listener,
+        options,
+      ]);
+    }
+    if (!store.hookActive) return undefined;
+    const target = this;
+    const slotKey = eventListenerSlotKey(type, options);
+    const once =
+      typeof options === 'object' && options !== null && Boolean(options.once);
+    let bySlot = hookEventTargetWrappers.get(target);
+    if (bySlot === undefined) {
+      bySlot = new Map();
+      hookEventTargetWrappers.set(target, bySlot);
+    }
+    let byListener = bySlot.get(slotKey);
+    if (byListener === undefined) {
+      byListener = new WeakMap();
+      bySlot.set(slotKey, byListener);
+    }
+    let entry = byListener.get(listener);
+    if (entry === undefined) {
+      let cleanup;
+      const wrapped = function guardedHookEventListener(...args) {
+        if (!store.hookActive) return undefined;
+        if (once) {
+          byListener.delete(listener);
+          store.onClose?.delete(cleanup);
+        }
+        if (typeof listener === 'function') {
+          return Reflect.apply(listener, this, args);
+        }
+        if (
+          typeof listener === 'object' &&
+          typeof listener.handleEvent === 'function'
+        ) {
+          return Reflect.apply(listener.handleEvent, listener, args);
+        }
+        return undefined;
+      };
+      cleanup = () => {
+        byListener.delete(listener);
+        try {
+          Reflect.apply(rawEventTargetRemoveEventListener, target, [
+            type,
+            wrapped,
+            typeof options === 'boolean' ? options : Boolean(options?.capture),
+          ]);
+        } catch {
+          // Ignore teardown errors on hostile targets.
+        }
+      };
+      entry = { wrapped, cleanup, scope: store };
+      byListener.set(listener, entry);
+      store.onClose?.add(cleanup);
+    }
+    return Reflect.apply(rawEventTargetAddEventListener, this, [
+      type,
+      entry.wrapped,
+      options,
+    ]);
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
+
+Object.defineProperty(globalThis.EventTarget.prototype, 'removeEventListener', {
+  value: function removeEventListener(type, listener, options) {
+    if (
+      listener !== null &&
+      listener !== undefined &&
+      (typeof listener === 'function' || typeof listener === 'object')
+    ) {
+      const bySlot = hookEventTargetWrappers.get(this);
+      if (bySlot !== undefined) {
+        const slotKey = eventListenerSlotKey(type, options);
+        const byListener = bySlot.get(slotKey);
+        const entry = byListener?.get(listener);
+        if (entry !== undefined) {
+          byListener.delete(listener);
+          entry.scope.onClose?.delete(entry.cleanup);
+          Reflect.apply(rawEventTargetRemoveEventListener, this, [
+            type,
+            entry.wrapped,
+            options,
+          ]);
+        }
+      }
+    }
+    return Reflect.apply(rawEventTargetRemoveEventListener, this, [
+      type,
+      listener,
+      options,
+    ]);
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
+
 const MAX_TEXT_EVENT_CHARS = 8 * 1024 * 1024;
 const MAX_RAW_TEXT_BYTES = 16 * 1024 * 1024;
 const MAX_RAW_TEXT_EVENTS = 128 * 1024;
+// The host rejects a terminal frame that carries more (protocol.ts).
+const MAX_DROPPED_TAGS = 64;
+const MAX_EAGER_OVERFLOW_ADVISORIES = 5;
 const MAX_ERROR_CHARS = 256 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_BASE64_IMAGE_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
@@ -63,12 +448,15 @@ let untrustedContext = null;
 let loader = null;
 let bindings = new Map();
 let activeExec = null;
+let activeManagedIo = null;
 let operationChain = Promise.resolve();
 let shuttingDown = false;
 let pendingCancelExecId = null;
 
-const cellEndHooks = [];
-const imageFilters = [];
+const cellEndHooks = new Set();
+const imageFilters = new Map();
+const MAX_CELL_END_HOOKS = 32;
+const MAX_IMAGE_FILTERS = 32;
 const timers = new Map();
 /** Upper bound on concurrently live sandbox timers (see scheduleTimer). */
 const MAX_LIVE_TIMERS = 1024;
@@ -226,7 +614,47 @@ function outputTag(meta) {
 }
 
 function recordDroppedTag(tag) {
-  if (tag) activeExec.droppedTags.set(tag.app, tag);
+  if (!tag) return;
+  const tags = activeExec.droppedTags;
+  tags.delete(tag.app);
+  tags.set(tag.app, tag);
+  if (tags.size > MAX_DROPPED_TAGS) tags.delete(tags.keys().next().value);
+}
+
+// The first overflowed advisories still leave at once, so a kernel killed
+// before its terminal frame has already delivered every item a reader sees.
+function retainOverflowAdvisory(exec, advisory) {
+  if (exec.overflowAdvisoryFrames < MAX_EAGER_OVERFLOW_ADVISORIES) {
+    exec.overflowAdvisoryFrames += 1;
+    send({
+      type: 'output',
+      execId: exec.execId,
+      kind: 'write',
+      text: '',
+      advisory,
+    });
+    return;
+  }
+  const pending = exec.pendingAdvisory;
+  exec.pendingAdvisory = {
+    items: [...(pending?.items ?? []), ...advisory.items].slice(0, 5),
+    count: Math.min(
+      Number.MAX_SAFE_INTEGER,
+      (pending?.count ?? 0) + advisory.count,
+    ),
+  };
+}
+
+function flushPendingAdvisory(exec) {
+  if (!exec.pendingAdvisory) return;
+  send({
+    type: 'output',
+    execId: exec.execId,
+    kind: 'write',
+    text: '',
+    advisory: exec.pendingAdvisory,
+  });
+  exec.pendingAdvisory = null;
 }
 
 function outputAdvisory(meta) {
@@ -234,11 +662,20 @@ function outputAdvisory(meta) {
   const value = JSON.parse(meta)?.advisory;
   if (value === undefined) return undefined;
   if (
-    !value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
-    !Array.isArray(value.items) || value.items.length === 0 || value.items.length > 5 ||
-    !value.items.every(item => typeof item === 'string' && item.length > 0 && item.length <= 512) ||
-    !Number.isSafeInteger(value.count) || value.count < value.items.length
-  ) throw new TypeError('invalid output advisory');
+    !value ||
+    typeof value !== 'object' ||
+    Object.keys(value).length !== 2 ||
+    !Array.isArray(value.items) ||
+    value.items.length === 0 ||
+    value.items.length > 5 ||
+    !value.items.every(
+      (item) =>
+        typeof item === 'string' && item.length > 0 && item.length <= 512,
+    ) ||
+    !Number.isSafeInteger(value.count) ||
+    value.count < value.items.length
+  )
+    throw new TypeError('invalid output advisory');
   return { items: value.items, count: value.count };
 }
 
@@ -250,7 +687,7 @@ function emitText(kind, level, text, meta) {
   if (advisory && (tag || kind !== 'write' || String(text).length > 4096))
     throw new TypeError('invalid advisory output');
   const retainAdvisory = () => {
-    if (advisory) send({ type: 'output', execId, kind, text: '', advisory });
+    if (advisory) retainOverflowAdvisory(activeExec, advisory);
   };
   if (
     activeExec.textEventCount >= MAX_RAW_TEXT_EVENTS ||
@@ -262,14 +699,6 @@ function emitText(kind, level, text, meta) {
     return;
   }
   const original = String(text);
-  if (
-    !tag &&
-    !advisory &&
-    (kind === 'write' || kind === 'console') &&
-    activeExec.emittedCuaTexts.has(original)
-  ) {
-    return;
-  }
   let kept = capText(original);
   if (original.length > MAX_TEXT_EVENT_CHARS) {
     activeExec.rawTextTruncated = true;
@@ -288,9 +717,6 @@ function emitText(kind, level, text, meta) {
     );
     activeExec.rawTextTruncated = true;
     recordDroppedTag(tag);
-  }
-  if (tag?.source === 'cua.state' && kept === original && original.length > 0) {
-    activeExec.emittedCuaTexts.add(original);
   }
   activeExec.textEventCount += 1;
   activeExec.rawTextBytes += Buffer.byteLength(kept, 'utf8');
@@ -466,9 +892,13 @@ function resolveImagePayload(payload) {
   };
 }
 
-function scheduleTimer(callback, delay, repeat) {
+function scheduleTimer(callback, delay, repeat, immediate = false) {
+  const store = asyncContext.getStore();
+  if (store?.cellEndHook === true && !store.hookActive) {
+    return nextTimerId++;
+  }
   const execId = currentExecId();
-  const scope = asyncContext.getStore() ?? { execId };
+  const scope = store ?? { execId };
   // Timers outlive the cell that armed them (deliberately — polling across
   // cells is useful), so an unbounded count would let one botched loop
   // permanently saturate this session's event loop. Cap the number of LIVE
@@ -482,8 +912,16 @@ function scheduleTimer(callback, delay, repeat) {
   const numericDelay =
     typeof delay === 'number' && Number.isFinite(delay) ? delay : 0;
   const safeDelay = Math.max(0, Math.min(numericDelay, 2 ** 31 - 1));
+  let cancelHookTimer = null;
   const invoke = () => {
-    if (!repeat) timers.delete(timerId);
+    if (scope.cellEndHook === true && !scope.hookActive) {
+      cancelTimer(timerId);
+      return;
+    }
+    if (!repeat) {
+      timers.delete(timerId);
+      if (cancelHookTimer) scope.timers?.delete(cancelHookTimer);
+    }
     asyncContext.run(scope, () => {
       try {
         callback();
@@ -492,10 +930,23 @@ function scheduleTimer(callback, delay, repeat) {
       }
     });
   };
-  const handle = repeat
-    ? hostSetInterval(invoke, safeDelay)
-    : hostSetTimeout(invoke, safeDelay);
-  timers.set(timerId, { handle, repeat, execId });
+  const handle = immediate
+    ? hostSetImmediate(invoke)
+    : repeat
+      ? hostSetInterval(invoke, safeDelay)
+      : hostSetTimeout(invoke, safeDelay);
+  if (scope.cellEndHook === true && scope.timers) {
+    cancelHookTimer = () => cancelTimer(timerId);
+    scope.timers.add(cancelHookTimer);
+  }
+  timers.set(timerId, {
+    handle,
+    repeat: Boolean(repeat && !immediate),
+    immediate: Boolean(immediate),
+    execId,
+    hookScope: scope.cellEndHook === true ? scope : null,
+    cancelHookTimer,
+  });
   return timerId;
 }
 
@@ -504,7 +955,11 @@ function cancelTimer(timerId) {
   const record = timers.get(timerId);
   if (!record) return;
   timers.delete(timerId);
-  if (record.repeat) hostClearInterval(record.handle);
+  if (record.cancelHookTimer) {
+    record.hookScope?.timers?.delete(record.cancelHookTimer);
+  }
+  if (record.immediate) hostClearImmediate(record.handle);
+  else if (record.repeat) hostClearInterval(record.handle);
   else hostClearTimeout(record.handle);
 }
 
@@ -518,14 +973,120 @@ function clearTimersForExec(execId) {
   }
 }
 
+/**
+ * An admitted desktop call is native work already dispatched: a cancelled cell
+ * stays open until it ends, and the host tears the kernel down if it never does.
+ */
+/** Every gated Computer Use call is admitted here before it dispatches. */
+function gatedInvoke(method, payload, options) {
+  if (inCellEndHook())
+    return Promise.reject(cellEndHookRefusal('Computer Use'));
+  return desktopHost.invoke(method, payload, options);
+}
+
+function trackDesktopCall(value) {
+  const exec = activeExec;
+  if (exec !== null && currentExecId() === exec.execId)
+    trackCancellationBarrier(exec, value);
+}
+
+/** True for a cell-end hook and every continuation or timer it armed. */
+function inCellEndHook() {
+  return asyncContext.getStore()?.cellEndHook === true;
+}
+
+function cellEndHookRefusal(subject) {
+  const ErrorCtor = untrustedContext
+    ? vm.runInContext('Error', untrustedContext)
+    : Error;
+  const error = new ErrorCtor(
+    `Cell-end hooks can only report; ${subject} is unavailable to them.`,
+  );
+  error.code = 'CAPABILITY_UNAVAILABLE';
+  return error;
+}
+
+function guardHookContinuation(scope, value) {
+  return asyncContext.run(null, () => {
+    const awaited = Promise.resolve(value);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let closed = !scope.hookActive;
+      const settle = (callback, result) => {
+        if (settled || closed || !scope.hookActive) return;
+        settled = true;
+        scope.onClose?.delete(onClose);
+        asyncContext.run(scope, () => callback(result));
+      };
+      const onClose = () => {
+        closed = true;
+        scope.onClose?.delete(onClose);
+      };
+      if (!closed) {
+        scope.onClose?.add(onClose);
+      }
+      void Reflect.apply(rawHostPromiseThen, awaited, [
+        (result) => settle(resolve, result),
+        (error) => settle(reject, error),
+      ]);
+    });
+  });
+}
+
+async function ensureCellDesktopLease() {
+  const exec = activeExec;
+  if (inCellEndHook()) throw cellEndHookRefusal('Computer Use');
+  if (
+    exec === null ||
+    currentExecId() !== exec.execId ||
+    exec.cancelRequested
+  ) {
+    throw desktopError(
+      'CAPABILITY_UNAVAILABLE',
+      'Start a JavaScript cell before using Computer Use.',
+    );
+  }
+  const grant = await desktopHost.invoke('ensureCellLease', {
+    execId: exec.execId,
+  });
+  if (activeExec !== exec || exec.cancelRequested)
+    throw desktopError(
+      'DEADLINE_EXPIRED',
+      'The desktop request was cancelled.',
+    );
+  desktopHost.setCellLease(grant.lease);
+  return grant.lease.leaseId;
+}
+
+function desktopError(code, message, extra) {
+  const ErrorConstructor =
+    untrustedContext === null
+      ? Error
+      : vm.runInContext('Error', untrustedContext);
+  return Object.assign(new ErrorConstructor(message), extra, { code });
+}
+
 function trackCancellationBarrier(exec, value) {
   if (activeExec !== exec) return value;
-  const barrier = Promise.resolve(value);
-  exec.cancellationBarriers.add(barrier);
-  void barrier.then(
-    () => exec.cancellationBarriers.delete(barrier),
-    () => exec.cancellationBarriers.delete(barrier),
-  );
+  const fromHook = inCellEndHook();
+  if (fromHook) {
+    admitHookBarrier(value);
+  }
+  // A hook's own budget ends before its dispatched work may; the cell result
+  // waits for these separately so nothing it started outlives the cell.
+  const sets = fromHook
+    ? [exec.cancellationBarriers, exec.hookBarriers]
+    : [exec.cancellationBarriers];
+  let barrier;
+  const release = () => {
+    for (const set of sets) set.delete(barrier);
+  };
+  barrier = asyncContext.run(null, () => {
+    const wrapped = Promise.resolve(value);
+    void Reflect.apply(rawHostPromiseThen, wrapped, [release, release]);
+    return wrapped;
+  });
+  for (const set of sets) set.add(barrier);
   // The callee must receive the real terminal value so it can classify an
   // already-dispatched operation as committed, refused, or failed. The cell
   // transform independently guards the caller's `await`, preventing user code
@@ -534,6 +1095,10 @@ function trackCancellationBarrier(exec, value) {
 }
 
 function guardCancellationContinuation(exec, value) {
+  const store = asyncContext.getStore();
+  if (store?.cellEndHook === true) {
+    return guardHookContinuation(store, value);
+  }
   const awaited = Promise.resolve(value);
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -602,16 +1167,55 @@ Object.defineProperty(idleSignal, 'waitUntil', {
   value: (value) => Promise.resolve(value),
 });
 Object.defineProperty(idleSignal, 'guardAwait', {
-  value: (value) => Promise.resolve(value),
+  value: (value) => {
+    const store = asyncContext.getStore();
+    if (store?.cellEndHook === true) {
+      return guardHookContinuation(store, value);
+    }
+    return Promise.resolve(value);
+  },
 });
 Object.defineProperty(idleSignal, 'guardAsyncIterable', {
-  value: (value) => value,
+  value: (value) => {
+    const store = asyncContext.getStore();
+    if (store?.cellEndHook === true) {
+      return guardAsyncIterable(null, value);
+    }
+    return value;
+  },
 });
 Object.freeze(idleSignal);
 
+// Trusted builtins captured before any user code can replace them.
+const trustedCpuUsage = process.cpuUsage.bind(process);
+const trustedMemoryUsage = process.memoryUsage.bind(process);
+const trustedHeapStatistics = v8.getHeapStatistics.bind(v8);
+
+function usageObservation() {
+  try {
+    const cpu = trustedCpuUsage();
+    const totalMicros = cpu.user + cpu.system;
+    if (!Number.isFinite(totalMicros) || totalMicros < 0) return null;
+    const cpuMs = Math.floor(totalMicros / 1000);
+    const memory = trustedMemoryUsage();
+    const rssBytes = Math.floor(memory.rss);
+    if (
+      !Number.isSafeInteger(cpuMs) ||
+      cpuMs < 0 ||
+      !Number.isSafeInteger(rssBytes) ||
+      rssBytes < 0
+    ) {
+      return null;
+    }
+    return { rssBytes, cpuMs, openHandles: null };
+  } catch {
+    return null;
+  }
+}
+
 function heapStatus() {
-  const memory = process.memoryUsage();
-  const heap = v8.getHeapStatistics();
+  const memory = trustedMemoryUsage();
+  const heap = trustedHeapStatistics();
   return {
     pid: process.pid,
     generation,
@@ -624,11 +1228,21 @@ function heapStatus() {
   };
 }
 
-const BOOTSTRAP_SOURCE = String.raw`
+const BOOTSTRAP_SOURCE =
+  `'use strict';\nconst managedIo = (${createManagedIoFacade.toString()})(bridge);\n` +
+  String.raw`
 'use strict';
 
 const intrinsicArrayBuffer = ArrayBuffer;
 const intrinsicError = Error;
+const intrinsicTypeError = TypeError;
+const intrinsicPromise = Promise;
+const intrinsicPromiseThen = Promise.prototype.then;
+const intrinsicPromiseResolve = Promise.resolve;
+const intrinsicPromiseAll = Promise.all;
+const intrinsicPromiseAllSettled = Promise.allSettled;
+const intrinsicPromiseRace = Promise.race;
+const intrinsicPromiseAny = Promise.any;
 const intrinsicUint8Array = Uint8Array;
 const intrinsicWeakSet = WeakSet;
 const intrinsicString = String;
@@ -636,6 +1250,7 @@ const intrinsicNumber = Number;
 const intrinsicObjectFreeze = Object.freeze;
 const intrinsicObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const intrinsicObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const intrinsicObjectDefineProperty = Object.defineProperty;
 const intrinsicObjectDefineProperties = Object.defineProperties;
 const intrinsicArrayBufferIsView = ArrayBuffer.isView;
 const intrinsicJSONParse = JSON.parse;
@@ -643,6 +1258,80 @@ const intrinsicJSONStringify = JSON.stringify;
 const intrinsicReflectApply = Reflect.apply;
 const intrinsicWeakSetHas = WeakSet.prototype.has;
 const intrinsicWeakSetAdd = WeakSet.prototype.add;
+const neverSettlingSandboxPromise = new intrinsicPromise(function () {});
+
+intrinsicObjectDefineProperty(intrinsicPromise.prototype, 'then', {
+  value: function then(onFulfilled, onRejected) {
+    const reactionId = bridge.registerHookReaction(this);
+    if (reactionId === 0) {
+      return intrinsicReflectApply(intrinsicPromiseThen, this, [
+        onFulfilled,
+        onRejected,
+      ]);
+    }
+    const wrapReaction = (fn) => {
+      if (typeof fn !== 'function') return fn;
+      return function guardedSandboxHookReaction(...args) {
+        if (!bridge.canRunHookReaction(reactionId)) {
+          return neverSettlingSandboxPromise;
+        }
+        return intrinsicReflectApply(fn, this, args);
+      };
+    };
+    const derived = intrinsicReflectApply(intrinsicPromiseThen, this, [
+      wrapReaction(onFulfilled),
+      wrapReaction(onRejected),
+    ]);
+    bridge.bindHookReactionPromise(reactionId, derived);
+    return derived;
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+intrinsicObjectDefineProperty(intrinsicPromise, 'resolve', {
+  value: {
+    resolve(value) {
+      const resolved = intrinsicReflectApply(intrinsicPromiseResolve, this, [
+        value,
+      ]);
+      bridge.recordActiveHookCombinatorSource(value, resolved);
+      return resolved;
+    },
+  }.resolve,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+for (const [combinatorName, rawCombinator] of [
+  ['all', intrinsicPromiseAll],
+  ['allSettled', intrinsicPromiseAllSettled],
+  ['race', intrinsicPromiseRace],
+  ['any', intrinsicPromiseAny],
+]) {
+  intrinsicObjectDefineProperty(intrinsicPromise, combinatorName, {
+    value: {
+      [combinatorName](iterable) {
+        const combinatorId = bridge.beginHookCombinator();
+        if (combinatorId === 0) {
+          return intrinsicReflectApply(rawCombinator, this, [iterable]);
+        }
+        let result;
+        try {
+          result = intrinsicReflectApply(rawCombinator, this, [iterable]);
+        } finally {
+          bridge.endHookCombinator(combinatorId, result);
+        }
+        return result;
+      },
+    }[combinatorName],
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
 
 function bridgeError(error) {
   let message = 'host bridge failed';
@@ -738,21 +1427,65 @@ const runtime = {
   get signal() {
     return bridge.currentSignal();
   },
+  get io() {
+    return managedIo;
+  },
+  process: deepFreeze({
+    tree: async (spec) =>
+      deepFreeze(
+        await bridge.processTree(spec === undefined ? {} : spec),
+      ),
+  }),
+  desktop: (() => {
+    const call = (method, spec) =>
+      bridge.desktopCall(method, spec === undefined ? {} : spec);
+    return deepFreeze({
+      acquire: (spec) => call('acquire', spec),
+      renew: (spec) => call('renew', spec),
+      status: (spec) => call('status', spec === undefined ? {} : spec),
+      release: (spec) => call('release', spec),
+      handoff: (spec) => call('handoff', spec),
+      pause: (spec) => call('pause', spec),
+      async withLease(spec, run) {
+        const lease = await call('acquire', spec);
+        try {
+          return await run(lease);
+        } finally {
+          try {
+            await call('release', { leaseId: lease.leaseId });
+          } catch {}
+        }
+      },
+    });
+  })(),
 };
 
 intrinsicObjectDefineProperties(runtime, {
   [Symbol.for('qwen.nodeRepl.cellEnd')]: {
     value: (hook) => {
-      try { bridge.registerCellEnd(hook); }
+      let dispose;
+      try { dispose = bridge.registerCellEnd(hook); }
       catch (error) { throw bridgeError(error); }
+      return deepFreeze(() => {
+        try { dispose(); }
+        catch (error) { throw bridgeError(error); }
+      });
     },
   },
   [Symbol.for('qwen.nodeRepl.imageFilter')]: {
     value: (filter) => {
       if (typeof filter !== 'function') throw new TypeError('image filter must be a function');
+      let dispose;
       try {
-        bridge.registerImageFilter((bytes, meta) => filter(new intrinsicUint8Array(bytes), intrinsicJSONParse(meta)));
+        dispose = bridge.registerImageFilter(
+          filter,
+          (bytes, meta) => filter(new intrinsicUint8Array(bytes), intrinsicJSONParse(meta)),
+        );
       } catch (error) { throw bridgeError(error); }
+      return deepFreeze(() => {
+        try { dispose(); }
+        catch (error) { throw bridgeError(error); }
+      });
     },
   },
   [Symbol.for('qwen.nodeRepl.cell')]: {
@@ -793,6 +1526,20 @@ function setIntervalWrapper(callback, delay, ...args) {
     throw bridgeError(error);
   }
 }
+function setImmediateWrapper(callback, ...args) {
+  if (typeof callback !== 'function') throw new TypeError('callback must be a function');
+  try {
+    return bridge.scheduleTimer(function invokeImmediateCallback() {
+      return intrinsicReflectApply(callback, undefined, args);
+    }, 0, false, true);
+  } catch (error) {
+    throw bridgeError(error);
+  }
+}
+function queueMicrotaskWrapper(callback) {
+  if (typeof callback !== 'function') throw new TypeError('callback must be a function');
+  bridge.scheduleMicrotask(callback);
+}
 function clearTimerWrapper(timerId) {
   try {
     bridge.cancelTimer(intrinsicNumber(timerId));
@@ -808,6 +1555,24 @@ intrinsicObjectDefineProperties(globalThis, {
   setInterval: { value: setIntervalWrapper, enumerable: true },
   clearTimeout: { value: clearTimerWrapper, enumerable: true },
   clearInterval: { value: clearTimerWrapper, enumerable: true },
+  setImmediate: {
+    value: setImmediateWrapper,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  },
+  clearImmediate: {
+    value: clearTimerWrapper,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  },
+  queueMicrotask: {
+    value: queueMicrotaskWrapper,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  },
 });
 
 `;
@@ -833,9 +1598,6 @@ function createContext(name) {
   context.Response = globalThis.Response;
   context.performance = performance;
   context.crypto = webcrypto;
-  context.queueMicrotask = globalThis.queueMicrotask;
-  context.setImmediate = globalThis.setImmediate;
-  context.clearImmediate = globalThis.clearImmediate;
   context.atob = (data) => Buffer.from(data, 'base64').toString('binary');
   context.btoa = (data) => Buffer.from(data, 'binary').toString('base64');
   const bridge = Object.freeze({
@@ -855,10 +1617,10 @@ function createContext(name) {
         recordDroppedTag(tag);
         return;
       }
-      if (imageFilters.length > 0) {
+      if (imageFilters.size > 0) {
         const bytes = Buffer.from(image.data, 'base64');
         const filterMeta = JSON.stringify(tag ? { tag } : null);
-        for (const filter of [...imageFilters]) {
+        for (const filter of [...imageFilters.values()]) {
           if (filter(bytes, filterMeta) === false) return;
         }
       }
@@ -869,12 +1631,30 @@ function createContext(name) {
     registerCellEnd(hook) {
       if (typeof hook !== 'function')
         throw new TypeError('cell end hook must be a function');
-      cellEndHooks.push(hook);
+      if (!cellEndHooks.has(hook) && cellEndHooks.size >= MAX_CELL_END_HOOKS) {
+        throw new Error(
+          `node_repl allows at most ${MAX_CELL_END_HOOKS} cell-end hooks`,
+        );
+      }
+      cellEndHooks.add(hook);
+      return () => {
+        cellEndHooks.delete(hook);
+      };
     },
-    registerImageFilter(filter) {
-      if (typeof filter !== 'function')
+    registerImageFilter(key, wrappedFilter) {
+      if (typeof key !== 'function' || typeof wrappedFilter !== 'function')
         throw new TypeError('image filter must be a function');
-      imageFilters.push(filter);
+      if (!imageFilters.has(key) && imageFilters.size >= MAX_IMAGE_FILTERS) {
+        throw new Error(
+          `node_repl allows at most ${MAX_IMAGE_FILTERS} image filters`,
+        );
+      }
+      if (!imageFilters.has(key)) {
+        imageFilters.set(key, wrappedFilter);
+      }
+      return () => {
+        imageFilters.delete(key);
+      };
     },
     cellInfo() {
       return JSON.stringify(
@@ -890,12 +1670,111 @@ function createContext(name) {
       return JSON.stringify(heapStatus());
     },
     currentSignal() {
+      const store = asyncContext.getStore();
+      if (store?.cellEndHook === true) {
+        return activeExec?.execId === store.execId
+          ? activeExec.abortController.signal
+          : idleSignal;
+      }
       const execId = currentExecId();
       if (!activeExec || activeExec.execId !== execId) return idleSignal;
       return activeExec.abortController.signal;
     },
     scheduleTimer,
     cancelTimer,
+    registerHookReaction,
+    bindHookReactionPromise,
+    canRunHookReaction,
+    beginHookCombinator,
+    recordActiveHookCombinatorSource,
+    endHookCombinator,
+    scheduleMicrotask(callback) {
+      const store = asyncContext.getStore();
+      if (store?.cellEndHook === true && !store.hookActive) return;
+      const scope = store ?? { execId: currentExecId() };
+      globalThis.queueMicrotask(() => {
+        if (scope.cellEndHook === true && !scope.hookActive) return;
+        asyncContext.run(scope, callback);
+      });
+    },
+    managedIoSync(method) {
+      try {
+        if (inCellEndHook()) {
+          const refusal = cellEndHookRefusal('managed I/O');
+          return JSON.stringify({
+            ok: false,
+            error: { code: refusal.code, message: refusal.message },
+          });
+        }
+        if (!activeManagedIo || currentExecId() !== activeExec?.execId) {
+          return JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CAPABILITY_UNAVAILABLE',
+              message: 'No managed I/O execution is active.',
+            },
+          });
+        }
+        return JSON.stringify({
+          ok: true,
+          result:
+            method === 'newRequestId'
+              ? activeManagedIo.bridge.newRequestId()
+              : activeExec.managedIoLimits,
+        });
+      } catch (error) {
+        return JSON.stringify({
+          ok: false,
+          error: { code: error.code, message: error.message },
+        });
+      }
+    },
+    desktopCall(method, payload) {
+      if (inCellEndHook())
+        return Promise.reject(cellEndHookRefusal('the desktop lease'));
+      // A cancelled or timed-out cell abandons the acquire it is waiting on.
+      const exec = activeExec;
+      return desktopHost.invoke(
+        method,
+        payload,
+        exec !== null && currentExecId() === exec.execId
+          ? { signal: exec.abortController.signal }
+          : undefined,
+      );
+    },
+    processTree(spec) {
+      if (inCellEndHook())
+        return Promise.reject(cellEndHookRefusal('process observation'));
+      return callProcessTree(spec);
+    },
+    async managedIoCall(method, payload) {
+      try {
+        if (inCellEndHook()) {
+          const refusal = cellEndHookRefusal('managed I/O');
+          return JSON.stringify({
+            ok: false,
+            error: { code: refusal.code, message: refusal.message },
+          });
+        }
+        if (!activeManagedIo || currentExecId() !== activeExec?.execId) {
+          return JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CAPABILITY_UNAVAILABLE',
+              message: 'No managed I/O execution is active.',
+            },
+          });
+        }
+        return JSON.stringify(
+          await activeManagedIo.callRaw(method, JSON.parse(payload)),
+        );
+      } catch (error) {
+        return JSON.stringify({
+          ok: false,
+          error: { code: error.code, message: error.message },
+        });
+      }
+    },
   });
   const bootstrap = vm.compileFunction(
     BOOTSTRAP_SOURCE,
@@ -921,6 +1800,7 @@ function initialize(message) {
     homeDir: String(message.homeDir),
     tmpDir: String(message.tmpDir),
     preloadCua: message.preloadCua === true,
+    desktopLease: message.desktopLease === true,
     moduleRoots: [...message.moduleRoots],
     readableRoots: [...message.readableRoots],
   };
@@ -1005,25 +1885,54 @@ function restoreBindings(checkpoint) {
 }
 
 async function flushCellEnd(exec, cancelled) {
-  let deadline =
-    cancelled || exec.abortController.signal.aborted
-      ? Date.now() + 200
-      : Infinity;
+  let cancelledFlush = Boolean(
+    cancelled || exec.abortController.signal.aborted,
+  );
+  let admittedCancelledHook = false;
+  let deadline = Date.now() + (cancelledFlush ? 200 : 1000);
+  const scopes = [];
   const onAbort = () => {
-    deadline = Date.now() + 200;
+    cancelledFlush = true;
+    deadline = Math.min(deadline, Date.now() + 200);
   };
   exec.abortController.signal.addEventListener('abort', onAbort, {
     once: true,
   });
   try {
     for (const hook of [...cellEndHooks]) {
-      const cancellationBudget = Number.isFinite(deadline);
-      const budget = Math.min(200, deadline - Date.now());
+      const cancellationBudget = cancelledFlush;
+      let budget = Math.min(200, deadline - Date.now());
+      // A loaded event loop can spend the wall-clock grace before the loop
+      // reaches this hook. The first hook admitted after cancellation starts
+      // anyway, so which hooks flush does not depend on scheduling; its own
+      // timer spends the budget and stops every hook after it.
+      if (budget <= 0 && cancellationBudget && !admittedCancelledHook) {
+        budget = 1;
+      }
       if (budget <= 0) break;
-      const scope = { execId: exec.execId, hookActive: true };
+      if (cancellationBudget) admittedCancelledHook = true;
+      const scope = {
+        execId: exec.execId,
+        hookActive: true,
+        cellSettled: false,
+        cellEndHook: true,
+        onClose: new Set(),
+        onSettle: new Set(),
+        timers: new Set(),
+      };
+      scopes.push(scope);
       let timer;
       try {
-        await asyncContext.run(scope, () => {
+        // Also bound synchronous callbacks; a Promise race alone cannot do so.
+        const hookResult = asyncContext.run(scope, () =>
+          vm.runInNewContext('hook()', { hook }, { timeout: budget }),
+        );
+        if (
+          hookResult !== null &&
+          (typeof hookResult === 'object' ||
+            typeof hookResult === 'function') &&
+          typeof hookResult.then === 'function'
+        ) {
           const timeout = new Promise((resolve) => {
             timer = hostSetTimeout(() => {
               // Timer expiry consumes the budget even if the wall clock lags.
@@ -1031,21 +1940,33 @@ async function flushCellEnd(exec, cancelled) {
               resolve();
             }, budget);
           });
-          // Also bound synchronous callbacks; a Promise race alone cannot do so.
-          return Promise.race([
-            vm.runInNewContext('hook()', { hook }, { timeout: budget }),
-            timeout,
-          ]);
-        });
+          await Promise.race([hookResult, timeout]);
+        }
       } catch {
         // A cleanup failure must not replace the cell's terminal result.
       } finally {
         scope.hookActive = false;
         hostClearTimeout(timer);
+        for (const close of [...scope.onClose]) close();
+        scope.onClose.clear();
+        for (const cancel of [...scope.timers]) cancel();
+        scope.timers.clear();
       }
     }
   } finally {
     exec.abortController.signal.removeEventListener('abort', onAbort);
+  }
+  // The budget bounds when hooks may start, not the work they dispatched; a
+  // barrier registered late by that work is still awaited here.
+  try {
+    while (exec.hookBarriers.size > 0)
+      await Promise.allSettled([...exec.hookBarriers]);
+  } finally {
+    for (const scope of scopes) {
+      scope.cellSettled = true;
+      for (const settle of [...scope.onSettle]) settle();
+      scope.onSettle.clear();
+    }
   }
 }
 
@@ -1073,6 +1994,7 @@ async function handleExec(message) {
     cancel: null,
     cancelRequested: false,
     cancellationBarriers: new Set(),
+    hookBarriers: new Set(),
     rawTextBytes: 0,
     textEventCount: 0,
     rawTextTruncated: false,
@@ -1080,8 +2002,9 @@ async function handleExec(message) {
     imageChars: 0,
     imagesDropped: 0,
     droppedTags: new Map(),
-    emittedCuaTexts: new Set(),
     previousDroppedTags: message.droppedTags ?? [],
+    overflowAdvisoryFrames: 0,
+    pendingAdvisory: null,
   };
   Object.defineProperty(exec.abortController.signal, 'waitUntil', {
     value: (value) => trackCancellationBarrier(exec, value),
@@ -1093,6 +2016,19 @@ async function handleExec(message) {
     value: (value) => guardAsyncIterable(exec, value),
   });
   activeExec = exec;
+  exec.managedIoLimits = message.io?.limits;
+  activeManagedIo = message.io?.enabled
+    ? createManagedIo({
+        sendFrame: send,
+        execId: message.execId,
+        retryTimestamp: message.io.retryTimestamp,
+        mintRequestId: (seed) =>
+          `r1.${seed}.${randomBytes(16).toString('hex')}`,
+        limits: message.io.limits,
+        signal: exec.abortController.signal,
+      })
+    : null;
+  setCurrentManagedIo(activeManagedIo);
   let cellModule = null;
   let hooksFlushed = false;
   try {
@@ -1137,30 +2073,48 @@ async function handleExec(message) {
         pendingCancelExecId = null;
         activeExec.cancel();
       }
+      let writeCuaGuide;
       const evaluation = (async () => {
         if (config.preloadCua && !untrustedContext.cua) {
           const { createCua } = await import('@qwen-code/cua-sdk/runtime');
           if (exec.cancelRequested || activeExec !== exec)
             throw new CellCancelledError();
           const runtime = untrustedContext.nodeRepl;
+          // Only a participating broker gates Computer Use; the legacy server
+          // keeps the upstream facade outside the desktop lease.
           Object.defineProperty(untrustedContext, 'cua', {
-            value: createCua(runtime),
+            value: config.desktopLease
+              ? gateCua(createCua(runtime), desktopHost, gatedInvoke, {
+                  barrier: trackDesktopCall,
+                  observedAt: () => new Date().toISOString(),
+                  ensureLease: ensureCellDesktopLease,
+                })
+              : createCua(runtime),
             enumerable: true,
           });
-          untrustedContext.cua.rewriteDocumentation();
+          writeCuaGuide = untrustedContext.cua.rewriteDocumentation.bind(
+            untrustedContext.cua,
+          );
         }
         if (exec.cancelRequested || activeExec !== exec)
           throw new CellCancelledError();
         await cell.evaluate({ timeout: message.timeoutMs });
       })();
       void evaluation.catch(() => undefined);
-      await Promise.race([evaluation, cancellation]);
-      if (activeExec.cancelRequested) throw new CellCancelledError();
+      try {
+        await Promise.race([evaluation, cancellation]);
+        if (activeExec.cancelRequested) throw new CellCancelledError();
+      } finally {
+        // Even a failed first cell keeps the guide after its own output.
+        writeCuaGuide?.();
+      }
       bindings = readSuccessfulBindings(cell.module, message.bindingExports);
     });
     hooksFlushed = true;
     await flushCellEnd(exec, false);
     if (exec.cancelRequested) throw new CellCancelledError();
+    const usage = usageObservation();
+    flushPendingAdvisory(exec);
     send({
       type: 'execResult',
       execId: message.execId,
@@ -1169,6 +2123,7 @@ async function handleExec(message) {
       rawTextTruncated: activeExec.rawTextTruncated,
       imagesDropped: activeExec.imagesDropped,
       droppedTags: [...exec.droppedTags.values()],
+      ...(usage === null ? {} : { usage }),
     });
   } catch (error) {
     const described = describeThrown(error);
@@ -1198,8 +2153,14 @@ async function handleExec(message) {
     } else {
       restoreBindings(entryBindings);
     }
-    if (!hooksFlushed)
+    if (!hooksFlushed) {
       await flushCellEnd(exec, status === 'cancelled' || status === 'timeout');
+      if (status === 'cancelled' || status === 'timeout') {
+        restoreBindings(entryBindings);
+      }
+    }
+    const usage = usageObservation();
+    flushPendingAdvisory(exec);
     send({
       type: 'execResult',
       execId: message.execId,
@@ -1213,8 +2174,13 @@ async function handleExec(message) {
       ...(described.stack ? { errorStack: described.stack } : {}),
       ...(described.code ? { errorCode: described.code } : {}),
       ...(described.details ? { errorDetails: described.details } : {}),
+      ...(usage === null ? {} : { usage }),
     });
   } finally {
+    setCurrentManagedIo(null);
+    activeManagedIo?.settle();
+    activeManagedIo = null;
+    desktopHost.setCellLease(null);
     activeExec = null;
   }
 }
@@ -1252,9 +2218,19 @@ async function shutdown(removeSessionTmpDir = false) {
   shuttingDown = true;
   activeExec?.abortController.abort();
   clearAllTimers();
-  const forceExit = hostSetTimeout(() => process.exit(0), 2000);
+  const forceExit = hostSetTimeout(() => {
+    try {
+      signalKernelGroup('SIGKILL');
+    } finally {
+      process.exit(0);
+    }
+  }, 2000);
   forceExit.unref();
   try {
+    desktopHost.dispose();
+    for (const entry of processTreePending.values())
+      entry.reject(new Error('the kernel is shutting down'));
+    processTreePending.clear();
     await untrustedContext?.cua?.[Symbol.asyncDispose]?.();
   } catch (error) {
     process.stderr.write(
@@ -1270,9 +2246,81 @@ async function shutdown(removeSessionTmpDir = false) {
       // The orphan is already exiting; cleanup remains best-effort.
     }
   }
+  let finishing = false;
+  const finish = async () => {
+    if (finishing) return;
+    finishing = true;
+    try {
+      await stopKernelGroup();
+    } catch (error) {
+      process.stderr.write(
+        `Kernel process group cleanup failed: ${error.message}\n`,
+      );
+    }
+    process.exit(0);
+  };
   protocolInput.destroy();
-  protocolOutput.end(() => process.exit(0));
-  hostSetTimeout(() => process.exit(0), 100).unref();
+  protocolOutput.end(finish);
+  hostSetTimeout(finish, 100).unref();
+}
+
+function signalKernelGroup(signal) {
+  if (process.platform === 'win32' || process.pid <= 1) return false;
+  // The detached kernel is still alive, so its PID cannot have been reused by
+  // a different group. Nothing signals this group from here after kernel exit.
+  try {
+    process.kill(-process.pid, signal);
+    return true;
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+function kernelGroupHasMembers() {
+  return new Promise((resolve) => {
+    const ps = execFile(
+      '/bin/ps',
+      ['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat='],
+      {
+        env: { LC_ALL: 'C' },
+        timeout: 250,
+        killSignal: 'SIGKILL',
+        maxBuffer: 1024 * 1024,
+      },
+      (error, stdout) => {
+        if (error) return resolve(undefined);
+        let ownGroup = false;
+        let members = false;
+        for (const line of stdout.trim().split('\n')) {
+          const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+          if (!match) return resolve(undefined);
+          const [, pid, group, state] = match;
+          if (Number(pid) === process.pid)
+            ownGroup = Number(group) === process.pid;
+          else if (
+            Number(group) === process.pid &&
+            Number(pid) !== ps.pid &&
+            !state.startsWith('Z')
+          )
+            members = true;
+        }
+        resolve(ownGroup ? members : undefined);
+      },
+    );
+  });
+}
+
+async function stopKernelGroup() {
+  if (process.platform === 'win32' || process.pid <= 1) return;
+  if ((await kernelGroupHasMembers()) === false) return;
+  if (!signalKernelGroup('SIGTERM')) return;
+  const deadline = performance.now() + 500;
+  while (performance.now() < deadline) {
+    await new Promise((resolve) => hostSetTimeout(resolve, 50));
+    if ((await kernelGroupHasMembers()) === false) return;
+  }
+  signalKernelGroup('SIGKILL');
 }
 
 function fatal(error) {
@@ -1291,6 +2339,38 @@ function routeMessage(message) {
   }
   if (message.type === 'cancel') {
     handleCancel(message);
+    return;
+  }
+  if (message.type === 'ioResult') {
+    activeManagedIo?.handleResult(message);
+    return;
+  }
+  if (message.type === 'processTreeResult') {
+    const entry = processTreePending.get(message.callId);
+    if (entry === undefined) return;
+    processTreePending.delete(message.callId);
+    const result = message.result;
+    if (result && typeof result === 'object' && result.ok === true) {
+      entry.resolve(result.value);
+      return;
+    }
+    const failure = result && typeof result === 'object' ? result.error : null;
+    const error = new Error(
+      failure && typeof failure.message === 'string'
+        ? failure.message
+        : 'The process snapshot failed.',
+    );
+    error.code =
+      failure && typeof failure.code === 'string'
+        ? failure.code
+        : 'NATIVE_ERROR';
+    if (failure && typeof failure.capability === 'string')
+      error.capability = failure.capability;
+    entry.reject(error);
+    return;
+  }
+  if (message.type === 'desktopResult') {
+    desktopHost.handleResult(message);
     return;
   }
   operationChain = operationChain

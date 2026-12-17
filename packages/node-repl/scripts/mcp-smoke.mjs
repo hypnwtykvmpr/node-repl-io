@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { proveResetGate } from './reset-gate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const serverEntry = path.join(here, '..', 'dist', 'index.js');
@@ -45,30 +46,16 @@ try {
     names.join(','),
   );
 
-  await client.callTool({
-    name: 'js',
-    arguments: { code: 'const x = 40;' },
-  });
-  const r = await client.callTool({
-    name: 'js',
-    arguments: { code: 'nodeRepl.write(String(x + 2));' },
-  });
-  check(
-    'binding persists across MCP calls',
-    textOf(r).includes('42'),
-    textOf(r).trim(),
-  );
-
-  await client.callTool({ name: 'js_reset', arguments: {} });
-  const r2 = await client.callTool({
-    name: 'js',
-    arguments: { code: 'nodeRepl.write(typeof x);' },
-  });
-  check(
-    'reset clears bindings over the wire',
-    textOf(r2).includes('undefined'),
-    textOf(r2).trim(),
-  );
+  try {
+    await proveResetGate(client);
+    check('reset gate: plant, reset, absence in order', true);
+  } catch (error) {
+    check(
+      'reset gate: plant, reset, absence in order',
+      false,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 } finally {
   await client.close();
 }

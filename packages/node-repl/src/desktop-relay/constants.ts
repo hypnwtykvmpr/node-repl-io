@@ -23,7 +23,7 @@ export const DESKTOP_RELAY_LABEL = 'com.qwencode.desktop-relay';
 export const DESKTOP_RELAY_SERVER_NAME = 'desktop-node-repl';
 
 /** Same version as the standalone runtime and its SDK dependency. */
-export const DESKTOP_RELAY_CUA_SDK_VERSION = '0.33.0';
+export const DESKTOP_RELAY_CUA_SDK_VERSION = '0.29.0';
 
 /**
  * The daemon drops `/acp` frames above 10 MB; leave room for the
@@ -33,6 +33,17 @@ export const MAX_RELAYED_REPLY_BYTES = 9 * 1024 * 1024;
 
 /** Leaves cancellation grace and transport time within the daemon's 30 s limit. */
 export const MAX_RELAYED_TIMEOUT_MS = 20_000;
+
+/**
+ * After a Deny, no page may open the approval dialog again for this long.
+ * Each further Deny doubles the wait, up to the cap, so a page cannot keep
+ * prompting until someone clicks Allow by mistake.
+ */
+export const CONSENT_COOLDOWN_BASE_MS = 30_000;
+export const CONSENT_COOLDOWN_MAX_MS = 15 * 60_000;
+
+/** A Deny older than this no longer escalates the next cooldown. */
+export const CONSENT_DENIAL_MEMORY_MS = 60 * 60_000;
 
 export function defaultRelayHome(): string {
   return path.join(os.homedir(), '.qwen', 'desktop-relay');

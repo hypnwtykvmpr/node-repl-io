@@ -1,321 +1,110 @@
-# @qwen-code/node-repl-mcp
+# Node REPL MCP server
 
-A standalone [Model Context Protocol](https://modelcontextprotocol.io) server that
-exposes a **session-persistent Node.js REPL** as two MCP tools. It runs a real
-Node.js kernel in a dedicated child process; top-level bindings, closures, and
-module state persist across calls within a session.
+This server keeps a persistent Node.js kernel running for an MCP client. Within a session, bindings, closures and loaded modules remain available from one call to the next. The checkout produces a standard REPL entry point and a separate entry point for managed process I/O.
 
-This package is **fully independent of `@qwen-code/qwen-code-core`** — any MCP
-client (Qwen Code via `mcpServers`, Claude, Codex, etc.) can run it.
+## Build from this checkout
 
-Source and development builds live in [Open Computer Use](https://github.com/QwenLM/open-computer-use).
-The public package name and optional Qwen Code desktop relay remain unchanged.
-
-## Tools
-
-| Tool       | Description                                                                                     |
-| ---------- | ----------------------------------------------------------------------------------------------- |
-| `js`       | Execute JavaScript to completion. `{ code, timeout_ms?, title? }`, default timeout 120 seconds. |
-| `js_reset` | Discard bindings and restart the kernel on the next call.                                       |
-
-The first call preloads global `cua` and emits the current platform's runtime
-documentation. Start with `var app = await cua.getApp("Application")`; it displays
-AX state automatically. Use `app.getAXState()`, `app.getScreenshot()`, or
-`app.getAXStateAndScreenshot()` for observations, with `emit:false` to suppress
-automatic display. Actions return void; observe to confirm the result. When output is truncated,
-uncertain action deliveries survive as one bounded advisory (up to five examples
-plus the remaining count) before the retained output, within the same text budget.
-Call `cua.rewriteDocumentation()` after context compaction. `cua.desktop` provides explicit foreground desktop input; `cua.getBrowser/getTab/createBrowserTab` wrap the existing browser SDK. The SDK and browser SDK are installed as matching dependencies. Graceful reset/disposal closes the native session and releases held desktop keys before terminating the kernel.
-
-### Cell semantics
-
-- Explicit output only: `nodeRepl.write(value)` for text, `nodeRepl.emitImage(png|jpeg|webp)`
-  for images; byte payloads may include JSON-serializable `metadata`, which is
-  returned immediately before each retained image and shares the 10,000-token
-  text budget. Metadata for rejected or omitted images is also omitted.
-  `console.*` is captured. Plain expression results are not returned.
-- For long output the server keeps the beginning and end. If it can save the
-  captured text in the session directory, the omission notice includes a quoted
-  path. These files contain no image payloads and cannot recover text discarded
-  by raw capture limits. The server keeps up to eight files, each at most 16 MiB,
-  and attempts removal on reset and disposal. Treat them as sensitive session data.
-- `nodeRepl.cwd` / `homeDir` / `tmpDir` and `nodeRepl.getHeapStatus()` are available.
-- Top-level static `import` is not allowed — use dynamic `await import()`.
-- Declared bindings stay live across cells: after replacing an observation,
-  helpers that captured its binding read the replacement. Helper assignments
-  and direct assignments share the same binding, including within one cell.
-- Bare packages resolve from the session `cwd` `node_modules` plus any directory
-  configured by the host with `QWEN_NODE_REPL_MODULE_DIRS`; package entrypoints use Node
-  singleton caching. Local `.js`/`.mjs` reload on each execution.
-- Node builtins are importable except `process`/`node:process`. Use
-  `(await import('node:module')).createRequire(import.meta.url)` for CommonJS or
-  native (N-API) addons.
-- Timeout and cancellation normally stop only the active cell. Earlier bindings
-  and the kernel process remain available, while new bindings from that cell are
-  not committed. If the kernel does not return a terminal result within five
-  seconds of cancellation, the host terminates it and reports that all bindings
-  were lost. A subsequent cell starts a fresh kernel. External actions may have
-  completed, so verify external state before retrying. `js_reset` or a
-  real process crash also discards all bindings.
-- When the kernel is retained, runtime errors keep completed statement/declarator
-  checkpoints; cancellation and timeout restore binding values from cell entry.
-  Object mutations and external side effects are not rolled back.
-
-> Isolation note: the VM context provides lifecycle/namespace isolation, **not** an
-> OS security sandbox. Imported packages and builtins run with ordinary Node.js
-> authority and inherit the parent environment. Grant this server only in trusted
-> contexts.
-
-## Usage
-
-### Requirements and installation
-
-Install Node.js **22 or later**, including npm, and the MCP client you want to
-use. Run the server on the computer whose desktop you want to control.
-The commands below target **0.33.0** and require that version's npm packages
-and native GitHub Release (`cua-driver-rs-v0.33.0`) to be published.
-
-`npx` downloads the server on first launch. It automatically installs
-`@qwen-code/cua-sdk@0.33.0` and `@qwen-code/browser-use@0.33.0`; the SDK's
-installation downloads the matching native payload and verifies its SHA-256
-checksum. Allow npm installation scripts and network access to npm and GitHub
-Releases. No separate SDK install, manual SDK import, skill installation,
-or standalone `qwen-cua-driver` CLI installation is needed.
-
-Claude Code and Codex do not require Qwen Code to use this server. These
-component versions do not require a Qwen Code CLI or Web Shell release with
-the same version. For direct native MCP tools instead of JavaScript, see the
-[CUA Driver README](../cua-driver/README.md#agent-integration).
-
-### Qwen Code
-
-On macOS/Linux:
+Follow the [source setup guide](https://github.com/hypnwtykvmpr/node-repl-io/blob/main/SETUP.md) to build the workspace and set up managed I/O. If you need only the standard JavaScript server, install Node.js 22.13 or later plus Corepack, then run these commands from the repository root:
 
 ```bash
-qwen mcp add --scope user node-repl npx -y @qwen-code/node-repl-mcp@0.33.0
+corepack pnpm install --frozen-lockfile
+npm run build
 ```
 
-This writes the server entry to `~/.qwen/settings.json`. Use `--scope project`
-for the current project's `.qwen/settings.json` instead. The equivalent
-settings entry is:
+## Connect an MCP client
 
-```jsonc
-{
-  "mcpServers": {
-    "node-repl": {
-      "command": "npx",
-      "args": ["-y", "@qwen-code/node-repl-mcp@0.33.0"],
-    },
-  },
-}
+From the repository root, run `npm run setup` to build and check both entry points. Paste the registration it prints under the name `node-repl`. Pass `--client <name>` for a specific client format. Local entries use absolute paths and select the Rust backend. On `darwin-x64` and `linux-arm64`, they also identify the development native bundle.
+
+### Use a packed tarball
+
+In an npm project, install the tarball for your host. Use the filename of the archive you received.
+
+```sh
+npm install ./node-repl-mcp.tgz
 ```
 
-### Claude Code
+Run `npx --no-install node-repl-mcp` for standard JavaScript, or `npx --no-install node-repl-io-experimental` for managed I/O with a compatible native bundle. For MCP stdio, set the client command to `npx` and the arguments to `--no-install` followed by the bin name. Launch it in the npm project where you installed the archive. See the [packed install instructions](https://github.com/hypnwtykvmpr/node-repl-io/blob/main/SETUP.md#installing-a-packed-tarball) if npm blocks the desktop dependency's install script.
 
-On macOS/Linux:
+For offline slot recovery from a packed install, run `npx --no-install node-repl-recover-slots --help`. Follow the [operator recovery steps](https://github.com/hypnwtykvmpr/node-repl-io/blob/main/SETUP.md#recover-slots-after-a-broker-restart) and use the packed command in place of `npm run recover-slots --`.
+
+Restart the client after pasting. `js`, `js_reset` and the I/O tools should then be present. As upstream, `js` works straight away with only `code`. Call `io_capabilities` to see which backend and features are live. Native I/O is release-qualified on Windows x64 and macOS Apple silicon; Linux and Intel Mac builds remain development-unqualified, and `io_capabilities` reports that. Field details are in the tools' MCP schemas for the version you run. For the ordinary persistent-JavaScript server alone, use `dist/index.js`.
+
+## Run JavaScript
+
+- `js` requires only `code`. The standard server also accepts `title` and `timeout_ms`, with a default timeout of 120 seconds. The managed server also accepts `timeoutMs` as an alias for `timeout_ms` and defaults to 30 seconds.
+- On the managed entry point, a call that omits `session` runs in your default session. The server opens that session on first use, and opens a new one if it has closed or expired; the reply in that case says earlier variables are gone. To get a separate, named workspace, pass a handle from `session_open`.
+- The managed server accepts an optional `requestId`. If you omit it, the server assigns one and shows it in the reply footer. For replay, keep the same ID and arguments while the original request is retained. If a reset makes that request's generation stale, use `io_lookup` with the original ID to see the record. Use a fresh ID to start new work.
+- `js_reset` takes no arguments. It discards your default session's bindings, and the next call starts a fresh kernel. With no default session it does nothing.
+- For text, use `console.log()` or `nodeRepl.write(value)`; for images, use `nodeRepl.emitImage()`. A bare expression produces no output. Load a module with a dynamic `await import()`.
+- Bare packages resolve from `<workspace>/node_modules` and from the module directories the host configures. The kernel caches package entry points. Local `.js` and `.mjs` modules reload on each execution.
+- After a cancellation or a timeout, binding values usually return to their state at cell entry. Object mutations, file writes and other external effects can persist. If the host has to replace the kernel, it reports the lost bindings.
+
+Imported modules and Node builtins run with the permissions of the host process. The VM isolates the JavaScript namespace. Use a trusted workspace, and watch for external effects before retrying a call.
+
+## Manage process I/O
+
+Open a session with `session_open`. Inspect the command plan with `io_explain`, then start work with `io_run`. Observe the resulting operation through `io_wait` or `io_status`. The operation handle is what identifies its streams for `io_read` and `io_write`.
+
+Use `io_cancel` to request cancellation. Check exit, stream completion and cleanup separately. A request ID lets a retry refer to the original submission. Use a fresh ID for new work.
+
+On Unix, kernel shutdown sends TERM to the kernel's process group while the kernel still owns it. Processes that stay in the group receive KILL if they ignore TERM. A child that leaves the group, such as one started detached, may outlive the kernel. Managed I/O gives you an operation handle and explicit cleanup status.
+
+On Linux, discovery tests whether `sh` can execute a POSIX command. The inventory reports its version as `unversioned`.
+
+## Browser and desktop tools
+
+When the runtime is available, the standard server preloads `cua` on the first cell. Start with `await cua.getState()` to see the devices and controls the host reports. Browser automation uses Browser Use, while the CUA SDK provides the desktop tools. Host setup and permissions are covered in the [CUA Driver guide](https://github.com/QwenLM/open-computer-use/blob/dd5eeb971b21f86d328b04fa573ff3b9d5a85f80/packages/cua-driver/README.md).
+
+The managed I/O server coordinates desktop access through a per-login lease. One participating session can hold the lease at a time. JavaScript cells on the standard server run outside this lease. Independent drivers imported directly by your code are unmanaged by the lease: it does not admit them, serialize them, or clean them up with the session.
+
+On macOS, grant Accessibility and Screen Recording to the host macOS identifies, such as the terminal or MCP client. On Linux, start the server with the environment of the desktop session you intend to control. Common variables include `DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, and `XDG_RUNTIME_DIR`. Read the driver's discovery result for the active display and the available controls.
+
+The native agent cursor is enabled by default. On macOS, a local picture-in-picture preview also tracks the session's two most recently observed, authorized windows, and refreshes while JavaScript is idle. Add `--no-overlay` or `--no-pip` to the server arguments in the MCP configuration to disable either surface; the flags pass through to the kernel. A fresh kernel from `js_reset` retires the cursor and preview that kernel owns. Setting `"experimental_pip": false` in the driver's `~/.cua-driver/config.json`, with the other keys preserved, also disables the preview; restart the owning host after editing. The [CUA Driver guide](https://github.com/QwenLM/open-computer-use/blob/dd5eeb971b21f86d328b04fa573ff3b9d5a85f80/packages/cua-driver/README.md) documents these surfaces and their controls.
+
+Use the stdio configuration above to run this checkout.
+
+## Host settings
+
+- `QWEN_NODE_REPL_ROOTS` adds readable roots. Use the host's path-list separator.
+- `QWEN_NODE_REPL_MODULE_DIRS` adds host-configured `node_modules` directories and persists across reset.
+- `QWEN_NODE_REPL_DEBUG` enables debug logging on stderr.
+- `NODE_REPL_IO_STATE_DIR` sets the experimental server's state directory. Give each independent server its own location.
+- `NODE_REPL_IO_REQUIRE_CLIENT_KEY=1` requires the hub's per-client token for calls that rely on an implicit default session. Set it once the hub stamps the token on forwarded calls.
+- `NODE_REPL_IO_HUB_URL` tells setup where your local hub serves `node-repl`.
+- The desktop runtime reads its own options from the server's environment: `CUA_DRIVER_RS_COORDINATE_SPACE` (with `CUA_DRIVER_RS_COORDINATE_SCALE`) and `MCP_MODEL_PAYLOAD_FILTER=1` are examples. The [CUA Driver guide](https://github.com/QwenLM/open-computer-use/blob/dd5eeb971b21f86d328b04fa573ff3b9d5a85f80/packages/cua-driver/README.md) describes them.
+
+## Troubleshoot a missing server
+
+If every server on one hub disappears at the same moment while the hub itself answers, the
+client lost its connections when the hub restarted. A restart ends every MCP session held
+against that hub; each client then waits before it tries again, and some back off for as long
+as an hour. The server cannot clear that wait, so reconnect from the client side:
+
+- Hermes: send `/reload mcp` in a chat.
+- Claude Code: `/mcp`, then reconnect the server.
+- Any other CLI: start a fresh session, or reconnect from its MCP settings.
+
+From the repository root, run the doctor with the full MCP URL. This command works in PowerShell and Unix shells. Replace the example URL with your hub's route.
+
+```sh
+npm run doctor -- --route "http://127.0.0.1:8790/servers/node-repl/mcp"
+```
+
+If the route proof passes, reload MCP in the client. If it fails, check the full URL and the hub's `node-repl` registration, then run the doctor again.
+
+## Check changes
+
+Run setup first so the native bundle is provisioned. Then run these commands from `packages/node-repl`:
 
 ```bash
-claude mcp add --scope user --transport stdio node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.0
+npm run typecheck
+npm run typecheck:io
+npm test
+npm run test:io -- tests/io/contracts.test.ts
 ```
 
-User scope is stored in `~/.claude.json`. Use `--scope project` to write the
-current project's `.mcp.json` instead; its `mcpServers` entry can use the same
-JSON shape as above. See the
-[Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+The last command checks the public I/O contract against the current harness. See the [repository overview](https://github.com/hypnwtykvmpr/node-repl-io#provenance) for the base revision and the changes this release carries.
 
-### Codex
+When you write a test, never identify a released resource by a number the OS can reuse, such as a file descriptor, process ID or handle value; observe it through something you still own instead. Never take a timer firing as proof that time has passed; read the clock.
 
-On macOS/Linux:
-
-```bash
-codex mcp add node-repl -- npx -y @qwen-code/node-repl-mcp@0.33.0
-```
-
-Alternatively, add the following to `~/.codex/config.toml`. The longer startup
-timeout allows time for the first npm/native payload download; add it to the
-existing table if you registered the server with the CLI.
-
-```toml
-[mcp_servers.node-repl]
-command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.33.0"]
-startup_timeout_sec = 120
-```
-
-Use an absolute `npx` executable path if the client's `PATH` does not include
-your Node.js installation. See the
-[official OpenAI MCP documentation](https://learn.chatgpt.com/docs/extend/mcp).
-
-### Windows client commands
-
-In PowerShell, use `cmd.exe` to launch npm's `npx` command. Run the command for
-your chosen client:
-
-```powershell
-# Qwen Code
-qwen mcp add --scope user node-repl cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
-
-# Claude Code
-claude mcp add --scope user --transport stdio node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
-
-# Codex
-codex mcp add node-repl -- cmd.exe /d /c npx -y @qwen-code/node-repl-mcp@0.33.0
-```
-
-For manual JSON/TOML configuration on Windows, set `command` to `"cmd.exe"`
-and `args` to `["/d", "/c", "npx", "-y", "@qwen-code/node-repl-mcp@0.33.0"]`.
-
-### Permissions and connection check
-
-Restart the client, then check `qwen mcp list`, `claude mcp list`, or
-`codex mcp list`. Inside the session, use `/mcp` to check that `node-repl`
-is connected and exposes `js` and `js_reset`. Ask the agent to execute this
-first `js` call:
-
-```js
-await cua.getState();
-```
-
-It displays the current platform's instructions and application inventory.
-Continue with `var app = await cua.getApp('Application name')` using an
-application from that observation. The global `cua` is already loaded.
-
-The native agent cursor is enabled by default. macOS also shows a live local
-PiP for the session's two most recently observed, authorized windows. It
-refreshes while JavaScript is idle. Drag a card or its Move preview handle to move the borderless window.
-Hover to reveal its floating controls, or close it to stop that preview; a later authorized observation can recreate it. `js_reset` clears the owning cursor and preview. Start the
-ordinary MCP server with `--no-overlay` or `--no-pip` to disable either surface.
-For desktop relay, set `"experimental_pip": false` in the local Mac's
-`~/.cua-driver/config.json`, preserving other keys, then restart the relay.
-Relay install arguments are not forwarded to its child server.
-Disable PiP and restart its host before sharing the desktop if its mirrored
-windows should not be visible; closing the current panel is only temporary.
-
-On macOS, grant Accessibility and Screen Recording to the responsible host
-shown by macOS (the client, terminal, or Node process, depending on how you
-launched it). Automation may also be requested for document/Finder actions.
-These SDK grants follow the host's OS responsibility chain; the standalone
-`QwenCuaDriver.app` grant does not replace them. On Linux, pass the desktop
-environment as described below. Browser automation uses Chrome 125 or later on
-macOS/Linux and requires the
-[Qwen Code browser extension](https://chromewebstore.google.com/detail/qwen-code/hdhmmjclhibojdddmancfgbkleahfaph)
-installed in the Chrome profile you want to control.
-
-### Local development and environment
-
-For a build in this repo, point at `dist/index.js`:
-
-```jsonc
-{
-  "mcpServers": {
-    "node-repl": {
-      "command": "node",
-      "args": ["/path/to/packages/node-repl/dist/index.js"],
-      "cwd": "/your/workspace",
-    },
-  },
-}
-```
-
-The `cwd` you set is the kernel's working directory and the base for bare-package
-resolution (`<cwd>/node_modules`).
-
-Environment:
-
-- `QWEN_NODE_REPL_ROOTS` — extra readable roots (path-list, OS delimiter).
-- `QWEN_NODE_REPL_MODULE_DIRS` — host-configured `node_modules` directories (path-list, OS delimiter); retained across reset.
-- `QWEN_NODE_REPL_DEBUG` — set truthy for stderr debug logging.
-
-### Linux desktop sessions
-
-When using the CUA SDK, start the MCP server with the environment of the desktop
-session it will control. The kernel inherits the server's environment at startup;
-variables removed by the MCP client cannot be recovered by the SDK. For Codex,
-add the following allowlist to the existing server entry in `config.toml`:
-
-```toml
-[mcp_servers.node-repl]
-command = "npx"
-args = ["-y", "@qwen-code/node-repl-mcp@0.33.0"]
-startup_timeout_sec = 120
-env_vars = ["DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "GTK_MODULES", "QT_ACCESSIBILITY", "QT_LINUX_ACCESSIBILITY_ALWAYS_ON"]
-```
-
-The client process must already have the correct values. For hosts that use an
-explicit `env` map, populate it from that same desktop session; display numbers,
-authentication paths, and bus addresses vary by machine and user. Restart the
-MCP server after changing its environment. An X11 connection failure is reported
-as `desktop_unavailable` by CUA discovery, rather than as an empty desktop.
-Linux supports X11 applications, including XWayland; native Wayland
-applications are unsupported. Add `env_vars` to the existing table rather
-than creating a second table for the same server.
-
-Uncaught errors preserve a string `code` and bounded `details` text in MCP output,
-including action and verification diagnostics. External side effects may already
-have happened when an error is thrown; use those diagnostics before retrying.
-
-## Desktop relay
-
-`node-repl-mcp desktop-relay` lends this server to a Qwen Code session running
-somewhere else, typically a headless dev box, so the Computer Use runtime can
-drive the desktop you are sitting at. On macOS:
-
-```bash
-npx -y @qwen-code/node-repl-mcp@0.33.0 desktop-relay install
-```
-
-This installs the server and `@qwen-code/cua-sdk` under `~/.qwen/desktop-relay`
-and registers a launchd socket on `127.0.0.1:47821` in inetd mode: nothing runs
-until something connects, and each connection gets its own short-lived process.
-
-- **Web Shell.** In a session served by a remote `qwen serve` (started with
-  `QWEN_SERVE_CLIENT_MCP_OVER_WS=1`), choose **Use this computer** in the sidebar
-  footer. A native dialog on this computer asks for approval; once allowed, the
-  relay starts the JavaScript MCP server here and registers it for that one session over the
-  daemon's reverse tool channel. Disconnect from the same entry.
-
-An approved session can run code on this computer with your permissions and see
-and control its screen, exactly as a local `node_repl` can. Every connection is
-approved separately; nothing is remembered. `desktop-relay status` shows the last
-connection, `desktop-relay uninstall [--purge]` removes the socket (and the
-runtime).
-
-If the browser cannot reach the relay, the remote connection may still be
-running. Request a local disconnect without using the loopback socket:
-
-```bash
-~/.qwen/desktop-relay/node_modules/.bin/node-repl-mcp desktop-relay disconnect
-```
-
-This checks the recorded process identity before sending SIGTERM; it does not
-download a package. For a custom installation, use that installation's executable
-and add `--home <dir>`. The command reports a disconnect request, not a confirmed
-shutdown; `desktop-relay status` shows the last recorded state.
-
-## Build & test
-
-```bash
-npm run build         # tsc (tsconfig.build.json) + copy runtime assets into dist/runtime
-npm run typecheck     # includes the test files
-npm test              # vitest: kernel integration, N-API, 100-cell + 10-kernel scale,
-                      # line fidelity, hoisting semantics, MCP surface
-npm run smoke           # kernel manager + output adapter, in-process
-npm run smoke:mcp       # real MCP client <-> built stdio server
-npm run smoke:lifecycle # proves the kernel child is reaped on stdin EOF / signals
-```
-
-Run the root workspace build first so the matching Browser Use and CUA SDK
-artifacts exist. Run Vitest from this package, or use the root `npm test` command
-which applies each package's own test configuration.
-
-## Provenance
-
-Ported from the Qwen Code PR #9499 Node REPL core (kernel, module loader, cell
-transform, protocol, security policy, kernel manager). The qwen-coupled result
-converter was replaced by `output-adapter.ts`, which emits MCP content blocks.
-The empty-in-production trusted-package / sha256-pinning layer was removed
-entirely: this runtime has no trusted-package or capability mechanism.
-
-Relayed `js` calls have a 20-second execution limit so cancellation and the
-terminal response fit the daemon's 30-second reverse-channel deadline. Local
-stdio calls use the default 120-second limit.
+---

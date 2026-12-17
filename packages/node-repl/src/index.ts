@@ -61,11 +61,7 @@ function isEntryPoint(): boolean {
   const argv1 = process.argv[1];
   if (argv1 === undefined) return false;
   try {
-    const resolved = pathToFileURL(realpathSync.native(argv1)).href;
-    if (process.platform === 'win32') {
-      return import.meta.url.toLowerCase() === resolved.toLowerCase();
-    }
-    return import.meta.url === resolved;
+    return import.meta.url === pathToFileURL(realpathSync(argv1)).href;
   } catch {
     return false;
   }

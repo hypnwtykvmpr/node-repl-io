@@ -659,7 +659,9 @@ export async function prepareNodeReplCell(
       ...carriedReferenceEdits(root, inheritedCarriedNames, previousNamespace),
     ];
     const activeBindings = new Map(
-      [...previousBindingsByName].filter(([name]) => !redeclaredNames.has(name)),
+      [...previousBindingsByName].filter(
+        ([name]) => !redeclaredNames.has(name),
+      ),
     );
     // `var` declarations hoist to the top of module scope and exist (as
     // undefined) before their declaring statement runs. Seed them up front so a
