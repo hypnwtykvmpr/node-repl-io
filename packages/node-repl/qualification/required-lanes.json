@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "note": "What a release claim must rest on, in the standalone repository. The release targets are the two the support matrix qualifies; their cases are the ledger cases this repository's suites produce (PLT-01/04/05/08 from the platform tooling cases, DED-01 from the operations acceptance case, BYT-01 from the byte-exact case). Required digests are named, never embedded: a tracked file cannot carry the digest of the tree that contains it, so the expected tree and artifact digests are supplied at qualification time with --tree-digest and --artifact-digest (or a run descriptor). The release qualification run must pass them: `node scripts/qualify-release.mjs --ledger <ledger> --tree-digest sha256:<64 hex> --artifact-digest sha256:<64 hex>`. Without both, a real ledger is blocked by design. The hosted lanes name which CI targets run each lane, so a workflow change that drops a lane or narrows a condition is visible against this file.",
+  "release": {
+    "cohort": "physical",
+    "targets": {
+      "windows-x64": {
+        "nativeTarget": "win32-x64",
+        "cases": [
+          "PLT-01.1",
+          "PLT-04.1",
+          "PLT-05.1",
+          "PLT-08.1",
+          "DED-01.1",
+          "BYT-01.1"
+        ]
+      },
+      "macos-arm64": {
+        "nativeTarget": "darwin-arm64",
+        "cases": [
+          "PLT-01.1",
+          "PLT-04.1",
+          "PLT-05.1",
+          "PLT-08.1",
+          "DED-01.1",
+          "BYT-01.1"
+        ]
+      }
+    },
+    "requiredDigests": ["tree", "artifact"]
+  },
+  "hosted": {
+    "targets": [
+      "win32-x64",
+      "win32-arm64",
+      "linux-x64",
+      "linux-arm64",
+      "darwin-x64",
+      "darwin-arm64"
+    ],
+    "setup": [
+      "Assert the requested operating system and architecture",
+      "Install locked dependencies",
+      "Fetch locked Rust dependencies"
+    ],
+    "lanes": {
+      "build:native": ["darwin-x64", "linux-arm64"],
+      "verify:package": [
+        "win32-x64",
+        "win32-arm64",
+        "linux-x64",
+        "darwin-arm64"
+      ],
+      "typecheck": "all",
+      "typecheck:io": "all",
+      "unit": "all",
+      "cargo": "all",
+      "cargo-fixture": "all",
+      "io": "all",
+      "io-probe": "all",
+      "check:skips": "all"
+    }
+  }
+}

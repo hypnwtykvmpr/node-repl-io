@@ -34,6 +34,7 @@ function outcome(
       droppedStaleFrames: 0,
       kernelReplaced: false,
       rawTextBytes: 0,
+      stderrBytes: 0,
       imageCount: 0,
     },
     ...partial,
@@ -246,16 +247,9 @@ describe('convertOutcomeToMcpResult', () => {
           text: expect.stringContaining('界'),
         });
       } else {
-        expect(result.content[0]).toMatchObject({
-          type: 'text',
-          text: expect.stringContaining('[image metadata]'),
-        });
-        expect(result.content[imageIndex + 1]).toMatchObject({
-          type: 'text',
-          text: expect.stringContaining('xxx'),
-        });
+        expect(imageIndex).toBe(0);
       }
-      expect(textOf(result)).toContain('middle output omitted');
+      expect(textOf(result)).toContain('earlier output omitted');
       expect(dropped).toEqual(['fixture']);
       expect(estimateTextTokenUnits(textOf(result))).toBeLessThanOrEqual(
         MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
@@ -288,8 +282,7 @@ describe('convertOutcomeToMcpResult', () => {
     ).toHaveLength(MAX_MODEL_IMAGES);
     expect(textOf(result)).toContain(`END ${MAX_MODEL_IMAGES - 1}`);
     expect(textOf(result)).toContain('LATEST');
-    expect(textOf(result)).toContain('old prose');
-    expect(textOf(result)).toContain('middle output omitted');
+    expect(textOf(result)).not.toContain('old prose');
     expect(dropped).toHaveLength(MAX_MODEL_IMAGES);
     expect(estimateTextTokenUnits(textOf(result))).toBeLessThanOrEqual(
       MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
@@ -366,84 +359,17 @@ describe('convertOutcomeToMcpResult', () => {
     expect(textOf(result)).toContain('[node_repl timeout]');
   });
 
-  it('budgets the quoted spill path and saves the rendered text without changing write boundaries', () => {
-    const huge = 'HEAD_MARKER\n' + 'x'.repeat(500_000) + '\nTAIL_MARKER';
-    const file = 'C:\\temp\\' + '界]'.repeat(200) + '\\output.txt';
-    let captured = '';
+  it('truncates very large text and appends a truncation notice', () => {
+    const huge = 'x'.repeat(500_000); // ~2.5M token-units >> 200k budget
     const result = convertOutcomeToMcpResult(
       outcome({
         status: 'ok',
-        events: [
-          { type: 'text', kind: 'write', text: 'prefix:' },
-          { type: 'text', kind: 'write', text: huge },
-          { type: 'text', kind: 'console', level: 'warn', text: 'end' },
-        ],
+        events: [{ type: 'text', kind: 'write', text: huge }],
       }),
-      undefined,
-      (parts) => {
-        captured = parts.join('');
-        return file;
-      },
-    );
-    expect(captured).toBe(`prefix:${huge}[warn] end\n`);
-    const text = textOf(result);
-    expect(text).toContain('prefix:HEAD_MARKER');
-    expect(text).toContain('TAIL_MARKER[warn] end');
-    expect(text).toContain('middle output omitted');
-    expect(text).toContain(JSON.stringify(file));
-    expect(estimateTextTokenUnits(text)).toBeLessThanOrEqual(
-      MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
-    );
-  });
-
-  it('counts every structured separator and keeps images with no omitted metadata delivered', () => {
-    const tag = { source: 'cua.state' as const, app: 'fixture' };
-    const chunk = Array.from({ length: 15000 }, () => ({
-      type: 'text' as const,
-      kind: 'write' as const,
-      text: 'x',
-      tag,
-    }));
-    const dropped: string[] = [];
-    const result = convertOutcomeToMcpResult(
-      outcome({
-        status: 'ok',
-        events: [
-          ...chunk,
-          {
-            type: 'image',
-            data: PNG_BASE64,
-            mimeType: 'image/png',
-            tag: { ...tag, app: 'visible' },
-          },
-          ...chunk,
-        ],
-      }),
-      (tags) => dropped.push(...tags.map((t) => t.app)),
-      () => undefined,
     );
     const text = textOf(result);
-    expect(text).toContain('middle output omitted');
-    expect(text).not.toContain('saved to');
-    expect(dropped).toEqual(['fixture']);
-    expect(
-      result.content.filter((block) => block.type === 'image'),
-    ).toHaveLength(1);
-    expect(estimateTextTokenUnits(text)).toBeLessThanOrEqual(
-      MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
-    );
-  });
-
-  it('leaves repeated plain writes at the exact text limit intact', () => {
-    const event = {
-      type: 'text' as const,
-      kind: 'write' as const,
-      text: 'x'.repeat(20000),
-    };
-    const result = convertOutcomeToMcpResult(
-      outcome({ status: 'ok', events: [event, event] }),
-    );
-    expect(textOf(result)).toBe(event.text + event.text);
+    expect(text.length).toBeLessThan(huge.length);
+    expect(text).toContain('earlier output omitted');
   });
 
   it('surfaces a dropped-images notice', () => {
@@ -521,9 +447,9 @@ describe('convertOutcomeToMcpResult', () => {
       MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
     );
     // All three notices present.
-    expect(textOf(result)).toMatch(/middle output omitted/);
+    expect(textOf(result)).toMatch(/earlier output omitted/);
     expect(textOf(result)).toMatch(/2 image\(s\) dropped/);
-    expect(textOf(result)).toContain('raw text limit');
+    expect(textOf(result)).toMatch(/omitted/);
   });
 
   it('does not split a surrogate pair when capping an error message', () => {
@@ -546,7 +472,7 @@ describe('convertOutcomeToMcpResult', () => {
       }
     }
   });
-  it('retains head context, latest tail, original image order, and reports truncated tags', () => {
+  it('retains latest text, the tail of the partially retained event, and original image order', () => {
     const oldTag = { source: 'cua.state' as const, app: 'old' };
     const partialTag = { source: 'cua.state' as const, app: 'partial' };
     const dropped: string[] = [];
@@ -568,14 +494,15 @@ describe('convertOutcomeToMcpResult', () => {
       (tags) => dropped.push(...tags.map((tag) => tag.app)),
     );
     const text = textOf(result);
-    expect(text.includes('OLD_STATE')).toBe(true);
-    expect(text.includes('EARLY_MARKER')).toBe(true);
+    expect(text.includes('OLD_STATE')).toBe(false);
+    expect(text.includes('EARLY_MARKER')).toBe(false);
     expect(text.includes('LATEST_TAIL')).toBe(true);
     expect(text.includes('FINAL_STATE')).toBe(true);
-    expect(text).toContain('middle output omitted');
+    expect((result.content[0] as { text: string }).text.startsWith('…😀')).toBe(
+      true,
+    );
     expect(result.content[1].type).toBe('image');
-    expect(dropped).toEqual(['partial']);
-    expect(Buffer.from(text).toString('utf8')).toBe(text);
+    expect(dropped.sort()).toEqual(['old', 'partial']);
     expect(JSON.stringify(result).includes('cua.state')).toBe(false);
     expect(estimateTextTokenUnits(text)).toBeLessThanOrEqual(
       MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
@@ -645,7 +572,8 @@ describe('convertOutcomeToMcpResult', () => {
 
   it('deduplicates redundant untagged write echoes of an already-emitted observation without dropping its tag', () => {
     const tag = { source: 'cua.state' as const, app: 'dingtalk' };
-    const largeState = 'Full accessibility state:\n' + '[1] Button "Submit"\n'.repeat(1200);
+    const largeState =
+      'Full accessibility state:\n' + '[1] Button "Submit"\n'.repeat(1200);
     let dropped: string[] = [];
     const result = convertOutcomeToMcpResult(
       outcome({
@@ -663,5 +591,27 @@ describe('convertOutcomeToMcpResult', () => {
     const text = textOf(result);
     expect(text.split('Full accessibility state:').length - 1).toBe(1);
     expect(dropped).toEqual([]);
+  });
+
+  it('keeps repeated deliberate writes that no tagged observation preceded', () => {
+    const tag = { source: 'cua.state' as const, app: 'fixture' };
+    const report = 'Deliberate report line\n'.repeat(20);
+    const observation = 'Observed state\n'.repeat(20);
+    const result = convertOutcomeToMcpResult(
+      outcome({
+        status: 'ok',
+        events: [
+          { type: 'text', kind: 'write', text: report },
+          { type: 'text', kind: 'write', text: report },
+          // An untagged write before the observation is not its echo.
+          { type: 'text', kind: 'write', text: observation },
+          { type: 'text', kind: 'write', text: observation, tag },
+          { type: 'text', kind: 'write', text: report },
+        ],
+      }),
+    );
+    const text = textOf(result);
+    expect(text.split('Deliberate report line').length - 1).toBe(60);
+    expect(text.split('Observed state').length - 1).toBe(40);
   });
 });

@@ -1,13 +1,20 @@
 packages:
-  - 'packages/browser-use'
-  - 'packages/cua-driver/typescript'
   - 'packages/node-repl'
-  - 'packages/chrome-extension'
-nodeLinker: hoisted
-linkWorkspacePackages: true
-overrides:
-  typescript: '5.8.3'
 allowBuilds:
+  '@qwen-code/cua-sdk': true
   esbuild: true
-  fsevents: false
-  msw: false
+  msw: true
+minimumReleaseAgeExclude:
+  - '@qwen-code/browser-use@0.29.0'
+  - '@qwen-code/cua-sdk@0.29.0'
+overrides:
+  qs: '6.17.1'
+  fast-uri: '3.1.9'
+  ip-address: '10.7.4'
+  hono: '4.13.18'
+  '@hono/node-server@2': '2.1.7'
+  body-parser: '2.4.0'
+  'express-rate-limit@8': '8.7.2'
+  proxy-addr: '2.0.8'
+  'vite@7': '7.3.8'
+  source-map-js: '1.2.2'

@@ -93,9 +93,9 @@ describe('prepareNodeReplCell', () => {
       },
     );
     expect(redeclared.source).not.toMatch(/const a = .*previous/);
-    expect(redeclared.bindingExports.map((entry) => entry.bindingName)).toEqual([
-      'a',
-    ]);
+    expect(redeclared.bindingExports.map((entry) => entry.bindingName)).toEqual(
+      ['a'],
+    );
   });
 
   it('collects destructuring, function, class, and Unicode names', async () => {
@@ -338,5 +338,17 @@ describe('prepareNodeReplCell', () => {
         cellId: 'accumulated-long-identifiers',
       }),
     ).rejects.toThrow(/cumulative binding-name sanity limit/i);
+  });
+
+  it('separates an unterminated trailing statement from the commit snapshot', async () => {
+    const prepared = await prepareNodeReplCell('let sepBoundary = 1', {
+      previousBindings: [],
+      cellId: 'separator-boundary',
+    });
+    // The commit fragment starts with the snapshot identifier; without the
+    // leading separator it would land directly on the preceding token.
+    expect(prepared.source).toMatch(
+      /\);__qwen_repl_separatorboundary_0__snapshot\[/,
+    );
   });
 });

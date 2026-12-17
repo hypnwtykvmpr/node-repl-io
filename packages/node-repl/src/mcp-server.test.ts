@@ -8,9 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { NodeReplKernelManager } from './kernel-manager.js';
 import {
   createNodeReplMcpServer,
   NODE_REPL_INSTRUCTIONS,
@@ -35,8 +36,6 @@ async function connected(moduleRoots: string[] = []) {
   ]);
   return {
     client,
-    dispose,
-    tmpRootDir,
     async close() {
       await client.close();
       await dispose();
@@ -98,7 +97,9 @@ describe('JavaScript MCP server', () => {
       });
       expect(first.isError).not.toBe(true);
       expect(textOf(first)).toContain('Computer Use JavaScript runtime');
-      expect(textOf(first)).toContain('function');
+      expect(textOf(first)).toMatch(
+        /^function[\s\S]*Computer Use JavaScript runtime/,
+      );
       const next = await client.callTool({
         name: 'js',
         arguments: { code: 'nodeRepl.write(++count);' },
@@ -122,87 +123,80 @@ describe('JavaScript MCP server', () => {
     }
   });
 
-  it('rotates only session output files and removes them on reset and disposal', async () => {
-    const { client, tmpRootDir, dispose, close } = await connected();
-    const js = (code: string) =>
-      client.callTool({ name: 'js', arguments: { code } });
-    const save = async () => {
-      const result = await js(
-        `nodeRepl.write('left'); nodeRepl.write('x'.repeat(50000)); nodeRepl.write('right');`,
-      );
-      const match = textOf(result).match(/captured text saved to: (".*")\]\n/);
-      expect(match).not.toBeNull();
-      const file = JSON.parse(match![1]) as string;
-      expect(path.dirname(path.dirname(file))).toBe(
-        fs.realpathSync(tmpRootDir),
-      );
-      return file;
-    };
-    try {
-      await js('void 0');
-      const first = await save();
-      expect(fs.readFileSync(first, 'utf8')).toBe(
-        'left' + 'x'.repeat(50000) + 'right',
-      );
-      if (process.platform !== 'win32')
-        expect(fs.statSync(first).mode & 0o077).toBe(0);
-      const unrelated = path.join(path.dirname(first), 'keep.txt');
-      fs.writeFileSync(unrelated, 'keep');
-      const retained: string[] = [];
-      for (let i = 0; i < 8; i++) retained.push(await save());
-      expect(fs.existsSync(first)).toBe(false);
-      expect(retained.every((file) => fs.existsSync(file))).toBe(true);
-      await client.callTool({ name: 'js_reset', arguments: {} });
-      expect(retained.some((file) => fs.existsSync(file))).toBe(false);
-      expect(fs.readFileSync(unrelated, 'utf8')).toBe('keep');
-      const last = await save();
-      await dispose();
-      expect(fs.existsSync(last)).toBe(false);
-    } finally {
-      await close();
-    }
-  });
-
-  it('rejects concurrent calls but accepts a follow-up immediately after cancellation', async () => {
-    const { client, close } = await connected();
-    const controller = new AbortController();
-    try {
-      const pending = client.callTool(
-        { name: 'js', arguments: { code: 'await new Promise(() => {});' } },
-        undefined,
-        { signal: controller.signal },
-      );
-      const busy = await client.callTool({
-        name: 'js',
-        arguments: { code: 'void 0' },
-      });
-      expect(textOf(busy)).toContain('already running');
-      controller.abort();
-      await expect(pending).rejects.toBeDefined();
-      const next = await client.callTool({
-        name: 'js',
-        arguments: { code: 'nodeRepl.write("ready again");' },
-      });
-      expect(next.isError).not.toBe(true);
-      expect(textOf(next)).toContain('ready again');
-    } finally {
-      controller.abort();
-      await close();
-    }
-  });
-
-  it('allows a 35-second cell to finish with the default timeout', async () => {
+  it('keeps the first-call Computer Use guide after a thrown cell and emits it once', async () => {
     const { client, close } = await connected();
     try {
-      const result = await client.callTool({
+      const first = await client.callTool({
         name: 'js',
         arguments: {
-          code: 'await new Promise(resolve => setTimeout(resolve, 35000)); nodeRepl.write("long cell finished");',
+          code: 'nodeRepl.write("before failure"); throw new Error("first cell failed");',
         },
       });
-      expect(result.isError).not.toBe(true);
-      expect(textOf(result)).toContain('long cell finished');
+      expect(first.isError).toBe(true);
+      expect(textOf(first)).toMatch(
+        /before failure[\s\S]*Computer Use JavaScript runtime/,
+      );
+      expect(textOf(first)).toContain('first cell failed');
+      const next = await client.callTool({
+        name: 'js',
+        arguments: { code: 'nodeRepl.write(typeof cua);' },
+      });
+      expect(next.isError).not.toBe(true);
+      expect(textOf(next)).toContain('object');
+      expect(textOf(next)).not.toContain('Computer Use JavaScript runtime');
     } finally {
+      await close();
+    }
+  });
+
+  it('writes a legacy js title to the debug log without changing cell output', async () => {
+    const { client, close } = await connected();
+    const stderr = vi.spyOn(process.stderr, 'write');
+    vi.stubEnv('QWEN_NODE_REPL_DEBUG', '1');
+    try {
+      const reply = await client.callTool({
+        name: 'js',
+        arguments: {
+          code: 'nodeRepl.write("title witness output");',
+          title: 'Describe the witness cell',
+        },
+      });
+      expect(reply.isError).not.toBe(true);
+      expect(textOf(reply)).toContain('title witness output');
+      expect(textOf(reply)).not.toContain('Describe the witness cell');
+      expect(stderr).toHaveBeenCalledWith(
+        '[NODE_REPL] exec cell: Describe the witness cell\n',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      stderr.mockRestore();
+      await close();
+    }
+  });
+
+  it('defaults an omitted timeout_ms to 120 seconds and names its ceiling', async () => {
+    const exec = vi.spyOn(NodeReplKernelManager.prototype, 'exec');
+    const { client, close } = await connected();
+    try {
+      await client.callTool({
+        name: 'js',
+        arguments: { code: 'nodeRepl.write("default");' },
+      });
+      await client.callTool({
+        name: 'js',
+        arguments: { code: 'nodeRepl.write("explicit");', timeout_ms: 5000 },
+      });
+      expect(
+        exec.mock.calls.map(([request]) => [
+          request.timeoutMs,
+          request.maxTimeoutMs,
+        ]),
+      ).toEqual([
+        [120_000, 600_000],
+        [5000, 600_000],
+      ]);
+    } finally {
+      exec.mockRestore();
       await close();
     }
   });

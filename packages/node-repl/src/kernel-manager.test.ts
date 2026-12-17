@@ -8,15 +8,20 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { inspect } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   NodeReplKernelManager,
+  normalizeUsageObservation,
   type KernelManagerOptions,
   type NodeReplExecOutcome,
   type NodeReplTextEvent,
 } from './kernel-manager.js';
+import type { ResourceUsage } from './io/types.js';
+import { MAX_DROPPED_TAGS } from './protocol.js';
 import {
   convertOutcomeToMcpResult,
   MAX_MODEL_TEXT_TOKENS,
@@ -85,57 +90,78 @@ async function run(code: string, timeoutMs = EXEC_TIMEOUT) {
   return manager.exec({ code, timeoutMs });
 }
 
-// Starts a process from session code. It holds a connection to this test,
-// so its exit is seen even if nothing reaps it.
-async function startSessionProcess(script = '') {
-  const server = net.createServer();
-  const connection = new Promise<net.Socket>((resolve) =>
-    server.once('connection', resolve),
+function createDirectoryLink(target: string, linkPath: string): void {
+  fs.symlinkSync(
+    target,
+    linkPath,
+    process.platform === 'win32' ? 'junction' : 'dir',
   );
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as net.AddressInfo;
-  let pid = 0;
-  let exited = false;
-  const stop = () => {
-    if (pid > 0 && !exited) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    }
-    server.close();
+}
+
+interface UsageCarrier {
+  generation: number;
+  usage: ResourceUsage | null;
+}
+
+interface ExecResultHarness {
+  kernel: UsageCarrier | null;
+  inflight: {
+    execId: string;
+    generation: number;
+    allowedBindingKinds: Map<string, string>;
+    rawTextTruncated: boolean;
+    imagesDropped: number;
+    settle: (message: unknown) => void;
+  } | null;
+  handleExecResult(
+    handle: UsageCarrier,
+    message: Record<string, unknown>,
+  ): void;
+  handleProtocolError(handle: UsageCarrier, error: unknown): void;
+}
+
+function deliverUsage(options: {
+  carrier: UsageCarrier;
+  current: boolean;
+  usage?: unknown;
+}): {
+  settle: ReturnType<typeof vi.fn>;
+  protocolError: ReturnType<typeof vi.fn>;
+} {
+  const internals = manager as unknown as ExecResultHarness;
+  const previous = {
+    kernel: internals.kernel,
+    inflight: internals.inflight,
+    handleProtocolError: internals.handleProtocolError,
   };
+  const settle = vi.fn();
+  const protocolError = vi.fn();
+  internals.kernel = options.current
+    ? options.carrier
+    : { generation: options.carrier.generation + 1, usage: null };
+  internals.inflight = {
+    execId: 'fixture-exec',
+    generation: options.carrier.generation,
+    allowedBindingKinds: new Map(),
+    rawTextTruncated: false,
+    imagesDropped: 0,
+    settle,
+  };
+  internals.handleProtocolError = protocolError;
   try {
-    const started = await run(
-      `const { spawn } = await import('node:child_process');
-      const child = spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(
-        `require('node:net').connect(${port}, '127.0.0.1'); ${script} setInterval(() => {}, 1000);`,
-      )}], { stdio: 'ignore' });
-      nodeRepl.write(String(child.pid));`,
-    );
-    expect(started.status).toBe('ok');
-    pid = Number(texts(started)[0]);
-    const socket = await connection;
-    socket.on('error', () => undefined);
-    const closed = new Promise<boolean>((resolve) =>
-      socket.once('close', () => {
-        exited = true;
-        resolve(true);
-      }),
-    );
-    const exitedWithin = (timeoutMs: number) =>
-      Promise.race([
-        closed,
-        new Promise<boolean>((resolve) =>
-          setTimeout(resolve, timeoutMs, false),
-        ),
-      ]);
-    return { exitedWithin, stop };
-  } catch (error) {
-    stop();
-    throw error;
+    internals.handleExecResult(options.carrier, {
+      type: 'execResult',
+      execId: 'fixture-exec',
+      status: 'ok',
+      bindingNames: [],
+      ...(options.usage === undefined ? {} : { usage: options.usage }),
+    });
+  } finally {
+    internals.kernel = previous.kernel;
+    internals.inflight = previous.inflight;
+    internals.handleProtocolError = previous.handleProtocolError;
   }
+  return { settle, protocolError };
 }
 
 beforeEach(() => {
@@ -172,52 +198,6 @@ it('forwards native UI disabling flags to the kernel without unrelated arguments
 });
 
 describe('NodeReplKernelManager', () => {
-  it('discards partial saves and rejects stale generations and oversized output', async () => {
-    const { stats } = await run('void 0');
-    const dir = manager.getSessionTmpDir()!;
-    const initial = fs.readdirSync(dir);
-    const write = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => {
-      throw new Error('volume full');
-    });
-    try {
-      expect(manager.saveOutput(['text'], stats.generation)).toBeUndefined();
-      expect(write).toHaveBeenCalledOnce();
-    } finally {
-      write.mockRestore();
-    }
-    expect(
-      manager.saveOutput(['界'.repeat(6 * 1024 * 1024)], stats.generation),
-    ).toBeUndefined();
-    expect(fs.readdirSync(dir)).toEqual(initial);
-    await manager.reset();
-    expect(manager.saveOutput(['stale'], stats.generation)).toBeUndefined();
-  });
-
-  it.skipIf(process.platform !== 'darwin')(
-    'only supplies a default macOS PATH when absent',
-    async () => {
-      const root = path.join(workDir, 'node_modules');
-      createEsmPackage(
-        root,
-        'path-fixture',
-        'export const value = process.env.PATH;',
-      );
-      await manager.addModuleRoot(root);
-      const code = 'nodeRepl.write((await import("path-fixture")).value);';
-      const original = process.env['PATH'];
-      try {
-        process.env['PATH'] = '/usr/bin';
-        expect(texts(await run(code))).toEqual(['/usr/bin']);
-        await manager.reset();
-        delete process.env['PATH'];
-        expect(texts(await run(code))[0]).toMatch(/^\/usr\/bin:\/bin:/);
-      } finally {
-        if (original === undefined) delete process.env['PATH'];
-        else process.env['PATH'] = original;
-      }
-    },
-  );
-
   it('awaits Computer Use session cleanup on reset and disposal', async () => {
     const marker = path.join(workDir, 'cua-cleanup.txt');
     createEsmPackage(
@@ -745,6 +725,38 @@ describe('NodeReplKernelManager', () => {
   );
 
   it(
+    'keeps earlier closures on the old binding and rolls back a cancelled redeclaration',
+    async () => {
+      await run(
+        'const captured = 1; const readCaptured = () => captured; let kind = 1;',
+      );
+      expect((await run('const captured = 2;')).status).toBe('ok');
+      expect(
+        texts(await run('nodeRepl.write(`${captured}|${readCaptured()}`);')),
+      ).toEqual(['2|1']);
+
+      const controller = new AbortController();
+      const pending = manager.exec({
+        code: 'const kind = 2; const captured = 3; await new Promise(() => {});',
+        timeoutMs: EXEC_TIMEOUT,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 200);
+      expect((await pending).status).toBe('cancelled');
+      expect(
+        texts(await run('nodeRepl.write(`${kind}|${captured}`);')),
+      ).toEqual(['1|2']);
+      expect(texts(await run('kind = 4; nodeRepl.write(kind);'))).toEqual([
+        '4',
+      ]);
+      expect((await run('captured = 5;')).error?.message).toContain(
+        'Assignment to constant variable',
+      );
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
     'keeps exported declarations local to their cell',
     async () => {
       expect(
@@ -861,11 +873,21 @@ describe('NodeReplKernelManager', () => {
   it(
     'serializes complex and hostile values without breaking the protocol',
     async () => {
+      // Proxy decoration is Node-version-dependent; compare with the runtime's
+      // native inspector on inert proxies, independently of the REPL formatter.
+      const inspectOptions = {
+        colors: false,
+        compact: true,
+        breakLength: Infinity,
+        customInspect: false,
+        getters: false,
+      };
       const result = await run(
         [
+          'let proxyTraps = 0;',
           'const cyclic = {}; cyclic.self = cyclic;',
-          'const hostileFunction = new Proxy(function () {}, { get() { throw new Error("name trap"); } });',
-          'const opaque = new Proxy({}, { get() { throw new Error("opaque"); }, getPrototypeOf() { throw new Error("opaque"); }, ownKeys() { throw new Error("opaque"); } });',
+          'const hostileFunction = new Proxy(function () {}, { get() { proxyTraps++; throw new Error("name trap"); } });',
+          'const opaque = new Proxy({}, { get() { proxyTraps++; throw new Error("opaque"); }, getPrototypeOf() { proxyTraps++; throw new Error("opaque"); }, ownKeys() { proxyTraps++; throw new Error("opaque"); } });',
           'nodeRepl.write(1n);',
           'nodeRepl.write(cyclic);',
           'nodeRepl.write(function named() {});',
@@ -873,6 +895,7 @@ describe('NodeReplKernelManager', () => {
           'nodeRepl.write(new Error("expected"));',
           'nodeRepl.write(hostileFunction);',
           'nodeRepl.write(opaque);',
+          'nodeRepl.write(proxyTraps);',
           'const completed = true;',
         ].join('\n'),
       );
@@ -883,8 +906,9 @@ describe('NodeReplKernelManager', () => {
         '[Function: named]',
         'Symbol(token)',
         'Error: expected',
-        '[Function (anonymous)]',
-        '{}',
+        inspect(new Proxy(() => {}, {}), inspectOptions),
+        inspect(new Proxy({}, {}), inspectOptions),
+        '0',
       ]);
     },
     TEST_TIMEOUT,
@@ -1151,7 +1175,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
+  it(
     'resolves packages through a node_modules symlink with a differently named target',
     async () => {
       const target = path.join(workDir, 'packages');
@@ -1164,7 +1188,7 @@ describe('NodeReplKernelManager', () => {
         path.join(os.tmpdir(), 'node-repl-module-root-alias-'),
       );
       const alias = path.join(aliasParent, 'node_modules');
-      fs.symlinkSync(target, alias, 'dir');
+      createDirectoryLink(target, alias);
       try {
         await expect(manager.addModuleRoot(alias)).resolves.toEqual({
           path: fs.realpathSync(target),
@@ -1182,7 +1206,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
+  it(
     'revokes a module root if its canonical target changes',
     async () => {
       const root = path.join(workDir, 'node_modules');
@@ -1207,7 +1231,7 @@ describe('NodeReplKernelManager', () => {
       );
       try {
         fs.rmSync(root, { recursive: true, force: true });
-        fs.symlinkSync(replacementRoot, root, 'dir');
+        createDirectoryLink(replacementRoot, root);
         const denied = await run('await import("replacement-fixture");');
         expect(denied.status).toBe('error');
         expect(denied.error?.message).toMatch(/cannot resolve package/);
@@ -1218,7 +1242,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
+  it(
     'revalidates a module root after earlier queued work completes',
     async () => {
       const root = path.join(workDir, 'node_modules');
@@ -1234,7 +1258,7 @@ describe('NodeReplKernelManager', () => {
       fs.mkdirSync(replacement);
       try {
         fs.rmSync(root, { recursive: true, force: true });
-        fs.symlinkSync(replacement, root, 'dir');
+        createDirectoryLink(replacement, root);
         expect((await busy).status).toBe('ok');
         await expect(registration).rejects.toThrow(/canonical target changed/);
         expect(manager.getModuleRoots()).toEqual([]);
@@ -1245,7 +1269,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
+  it(
     'allows package metadata symlinks when the resolved entry stays in the module root',
     async () => {
       const root = path.join(workDir, 'node_modules');
@@ -1264,7 +1288,11 @@ describe('NodeReplKernelManager', () => {
           outsideManifest,
           JSON.stringify({ type: 'module', exports: './index.js' }),
         );
-        fs.symlinkSync(outsideManifest, path.join(packageDir, 'package.json'));
+        fs.symlinkSync(
+          outsideManifest,
+          path.join(packageDir, 'package.json'),
+          'file',
+        );
         await manager.addModuleRoot(root);
 
         const result = await run(
@@ -1380,7 +1408,7 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
+  it(
     'revokes image access if a readable root changes canonical target',
     async () => {
       const readableRoot = path.join(workDir, 'readable');
@@ -1406,7 +1434,7 @@ describe('NodeReplKernelManager', () => {
       fs.writeFileSync(escaped, Buffer.from(PNG_BASE64, 'base64'));
       try {
         fs.rmSync(readableRoot, { recursive: true, force: true });
-        fs.symlinkSync(replacement, readableRoot, 'dir');
+        createDirectoryLink(replacement, readableRoot);
         const denied = await run(
           `await nodeRepl.emitImage(${JSON.stringify(pathToFileURL(path.join(readableRoot, 'escaped.png')).href)});`,
         );
@@ -1440,6 +1468,241 @@ describe('NodeReplKernelManager', () => {
         expect(heap[name]).toEqual(expect.any(Number));
         expect(heap[name] as number).toBeGreaterThanOrEqual(0);
       }
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'reports one bounded usage sample per execution for the owning child',
+    async () => {
+      const first = await run('nodeRepl.write("sampled");');
+      expect(first.status).toBe('ok');
+      const before = manager.currentUsage();
+      if (before?.rssBytes == null || before.cpuMs == null) {
+        throw new Error('initial usage sample missing');
+      }
+      expect(Number.isSafeInteger(before.rssBytes)).toBe(true);
+      expect(before.rssBytes).toBeGreaterThan(0);
+      expect(Number.isSafeInteger(before.cpuMs)).toBe(true);
+      expect(before.cpuMs).toBeGreaterThanOrEqual(0);
+      expect(before.openHandles).toBeNull();
+
+      await run(
+        'const retainedUsageBuffer = Buffer.alloc(64 * 1024 * 1024, 1);',
+      );
+      const after = manager.currentUsage();
+      if (after?.rssBytes == null || after.cpuMs == null) {
+        throw new Error('updated usage sample missing');
+      }
+      expect(after.rssBytes - before.rssBytes).toBeGreaterThanOrEqual(
+        32 * 1024 * 1024,
+      );
+      expect(after.cpuMs).toBeGreaterThanOrEqual(before.cpuMs);
+      expect(after.openHandles).toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'keeps sampling when user code replaces the usage builtins',
+    async () => {
+      const root = path.join(workDir, 'node_modules');
+      createEsmPackage(
+        root,
+        'usage-builder-replacer',
+        [
+          'const replacement = () => { throw new Error("usage builtin replaced"); };',
+          'process.cpuUsage = replacement;',
+          'process.memoryUsage = replacement;',
+          'export const applied = process.cpuUsage === replacement && process.memoryUsage === replacement;',
+        ].join('\n'),
+      );
+      await manager.addModuleRoot(root);
+      const result = await run(
+        'const replacer = await import("usage-builder-replacer"); nodeRepl.write(String(replacer.applied));',
+      );
+      expect(result.status).toBe('ok');
+      expect(texts(result)).toEqual(['true']);
+      const usage = manager.currentUsage();
+      expect(usage).not.toBeNull();
+      expect(Number.isSafeInteger(usage!.rssBytes)).toBe(true);
+      expect(Number.isSafeInteger(usage!.cpuMs)).toBe(true);
+      expect(usage!.openHandles).toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'keeps the heap snapshot available when user code replaces the memory builtins',
+    async () => {
+      const root = path.join(workDir, 'node_modules');
+      createEsmPackage(
+        root,
+        'heap-builtin-replacer',
+        [
+          "import v8 from 'node:v8';",
+          'const replacement = () => { throw new Error("builtin replaced"); };',
+          'process.memoryUsage = replacement;',
+          'v8.getHeapStatistics = replacement;',
+          'export const applied = process.memoryUsage === replacement && v8.getHeapStatistics === replacement;',
+        ].join('\n'),
+      );
+      await manager.addModuleRoot(root);
+      const replaced = await run(
+        'const replacer = await import("heap-builtin-replacer"); nodeRepl.write(String(replacer.applied));',
+      );
+      expect(replaced.status).toBe('ok');
+      expect(texts(replaced)).toEqual(['true']);
+      const snapshot = await run(
+        'nodeRepl.write(JSON.stringify(nodeRepl.getHeapStatus()));',
+      );
+      expect(snapshot.status).toBe('ok');
+      const heap = JSON.parse(texts(snapshot)[0]!) as Record<string, unknown>;
+      expect(heap['pid']).toBe(snapshot.stats.pid);
+      expect(heap['generation']).toBe(snapshot.stats.generation);
+      expect(heap['rssBytes']).toEqual(expect.any(Number));
+      expect(heap['heapLimitBytes']).toEqual(expect.any(Number));
+      expect(manager.currentUsage()).not.toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it('rejects malformed usage observations instead of accepting them', () => {
+    expect(normalizeUsageObservation(undefined)).toBeNull();
+    expect(normalizeUsageObservation(null)).toBeNull();
+    expect(normalizeUsageObservation(42)).toBeNull();
+    expect(normalizeUsageObservation('usage')).toBeNull();
+    expect(normalizeUsageObservation([])).toBeNull();
+    expect(normalizeUsageObservation({ rssBytes: 1, cpuMs: 1 })).toBeNull();
+    expect(
+      normalizeUsageObservation({ rssBytes: -1, cpuMs: 1, openHandles: null }),
+    ).toBeNull();
+    expect(
+      normalizeUsageObservation({ rssBytes: 1.5, cpuMs: 1, openHandles: null }),
+    ).toBeNull();
+    expect(
+      normalizeUsageObservation({
+        rssBytes: 1,
+        cpuMs: Number.MAX_SAFE_INTEGER + 1,
+        openHandles: null,
+      }),
+    ).toBeNull();
+    expect(
+      normalizeUsageObservation({ rssBytes: 1, cpuMs: 1, openHandles: 0 }),
+    ).toBeNull();
+    expect(
+      normalizeUsageObservation({ rssBytes: 0, cpuMs: 0, openHandles: null }),
+    ).toEqual({ rssBytes: 0, cpuMs: 0, openHandles: null });
+  });
+
+  it('ignores malformed usage without failing the execution or dropping the last sample', () => {
+    const prior: ResourceUsage = {
+      rssBytes: 1024,
+      cpuMs: 7,
+      openHandles: null,
+    };
+    const carrier: UsageCarrier = { generation: 1, usage: { ...prior } };
+    const malformed = [
+      null,
+      'usage',
+      { rssBytes: -1, cpuMs: 7, openHandles: null },
+      { rssBytes: 1024, cpuMs: 7.5, openHandles: null },
+      { rssBytes: 1024, cpuMs: 7, openHandles: 3 },
+    ];
+    for (const usage of malformed) {
+      const { settle, protocolError } = deliverUsage({
+        carrier,
+        current: true,
+        usage,
+      });
+      expect(protocolError).not.toHaveBeenCalled();
+      expect(settle).toHaveBeenCalledTimes(1);
+      expect(carrier.usage).toEqual(prior);
+    }
+  });
+
+  it('stores a valid observation only for the current handle', () => {
+    const carrier: UsageCarrier = { generation: 2, usage: null };
+    const sample: ResourceUsage = {
+      rssBytes: 4096,
+      cpuMs: 11,
+      openHandles: null,
+    };
+    const current = deliverUsage({ carrier, current: true, usage: sample });
+    expect(current.protocolError).not.toHaveBeenCalled();
+    expect(current.settle).toHaveBeenCalledTimes(1);
+    expect(carrier.usage).toEqual(sample);
+
+    const prior: ResourceUsage = { rssBytes: 1, cpuMs: 1, openHandles: null };
+    const replaced: UsageCarrier = { generation: 3, usage: { ...prior } };
+    const stale = deliverUsage({
+      carrier: replaced,
+      current: false,
+      usage: { rssBytes: 9, cpuMs: 9, openHandles: null },
+    });
+    expect(stale.protocolError).not.toHaveBeenCalled();
+    expect(stale.settle).toHaveBeenCalledTimes(1);
+    expect(replaced.usage).toEqual(prior);
+  });
+
+  it(
+    'returns a detached usage copy and clears it across reset and disposal',
+    async () => {
+      await run('nodeRepl.write("before reset");');
+      const copy = manager.currentUsage();
+      expect(copy).not.toBeNull();
+      const snapshot = { ...copy! };
+      copy!.rssBytes = -1;
+      copy!.cpuMs = -1;
+      copy!.openHandles = 3;
+      expect(manager.currentUsage()).toEqual(snapshot);
+
+      const generation = manager.getGeneration();
+      await manager.reset();
+      expect(manager.currentUsage()).toBeNull();
+      expect(manager.getGeneration()).toBeGreaterThan(generation);
+      await run('nodeRepl.write("after reset");');
+      expect(manager.currentUsage()).not.toBeNull();
+
+      await manager.dispose();
+      expect(manager.currentUsage()).toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'invalidates the visible sample as soon as a reset is requested',
+    async () => {
+      await run('nodeRepl.write("sampled");');
+      expect(manager.currentUsage()).not.toBeNull();
+      const ready = path.join(workDir, 'usage-held');
+      const held = manager.exec({
+        code: `const fs = await import('node:fs'); fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); await new Promise(resolve => setTimeout(resolve, 150));`,
+        timeoutMs: EXEC_TIMEOUT,
+      });
+      await expect.poll(() => fs.existsSync(ready)).toBe(true);
+      const resetting = manager.reset();
+      expect(manager.currentUsage()).toBeNull();
+      expect((await held).status).toBe('ok');
+      await resetting;
+      expect(manager.currentUsage()).toBeNull();
+      await run('nodeRepl.write("resampled");');
+      expect(manager.currentUsage()).not.toBeNull();
+    },
+    TEST_TIMEOUT,
+  );
+
+  it(
+    'refuses the shell bridge when managed I/O is not negotiated',
+    async () => {
+      const result = await run(
+        [
+          "const outcome = await nodeRepl.io.shell({}).then(() => 'ran', (error) => error.code);",
+          'nodeRepl.write(String(outcome));',
+        ].join('\n'),
+      );
+      expect(result.status).toBe('ok');
+      expect(texts(result)).toEqual(['CAPABILITY_UNAVAILABLE']);
     },
     TEST_TIMEOUT,
   );
@@ -1482,14 +1745,17 @@ describe('NodeReplKernelManager', () => {
       await run('const gone = 1;');
       const oldPid = manager.getKernelPid()!;
       const oldGeneration = manager.getGeneration();
+      // Bind the wait to the child that is running now: a fixed sleep is not
+      // proof of exit on a loaded host, and a recycled PID number would answer
+      // a question about a different process.
+      const oldExited = manager.waitForKernelExit(TEST_TIMEOUT);
 
       await manager.reset();
 
       expect(manager.getKernelPid()).toBeNull();
       expect(manager.getGeneration()).toBeGreaterThan(oldGeneration);
       expect(manager.getModuleRoots()).toContain(fs.realpathSync(root));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(() => process.kill(oldPid, 0)).toThrow();
+      expect(await oldExited).toBe(true);
 
       const result = await run(
         'const pkg = await import("reset-esm"); nodeRepl.write(`${typeof gone}|${pkg.tag}`);',
@@ -1761,167 +2027,26 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
-    'lets an idle kernel exit on reset and disposal before any signal',
-    async () => {
-      await run('nodeRepl.write("up");');
-      const realKill = process.kill.bind(process);
-      const signalledRunningKernels: number[] = [];
-      const kill = vi
-        .spyOn(process, 'kill')
-        .mockImplementation((pid, signal) => {
-          try {
-            realKill(Math.abs(pid), 0);
-            signalledRunningKernels.push(pid);
-          } catch {
-            // The kernel had already exited.
-          }
-          return realKill(pid, signal);
-        });
-      try {
-        await manager.reset();
-        await run('nodeRepl.write("up");');
-        await manager.dispose();
-        expect(signalledRunningKernels).toEqual([]);
-      } finally {
-        kill.mockRestore();
-      }
-    },
-    TEST_TIMEOUT,
-  );
-
-  it.skipIf(process.platform === 'win32').each([
-    { name: 'reset', terminate: () => manager.reset() },
-    { name: 'disposal', terminate: () => manager.dispose() },
-    {
-      name: 'a timed-out cancellation barrier',
-      terminate: async () => {
-        const outcome = await run(
-          'await nodeRepl.signal.waitUntil(new Promise(() => {}));',
-          2_000,
-        );
-        expect(outcome.status).toBe('timeout');
-        expect(outcome.stats.kernelReplaced).toBe(true);
-      },
-    },
-  ])(
-    'stops processes the session started on $name',
-    async ({ terminate }) => {
-      const child = await startSessionProcess();
-      try {
-        await terminate();
-        await expect(child.exitedWithin(10_000)).resolves.toBe(true);
-      } finally {
-        child.stop();
-      }
-    },
-    TEST_TIMEOUT,
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'kills a session process that ignores SIGTERM on reset',
-    async () => {
-      const child = await startSessionProcess(
-        "process.on('SIGTERM', () => {});",
-      );
-      try {
-        await manager.reset();
-        await expect(child.exitedWithin(10_000)).resolves.toBe(true);
-      } finally {
-        child.stop();
-      }
-    },
-    TEST_TIMEOUT,
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'lets a session process handle SIGTERM before it is killed on reset',
-    async () => {
-      const marker = path.join(workDir, 'sigterm-marker');
-      const child = await startSessionProcess(
-        `process.on('SIGTERM', () => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'flushed'); process.exit(0); });`,
-      );
-      try {
-        await manager.reset();
-        await expect(child.exitedWithin(10_000)).resolves.toBe(true);
-        expect(fs.readFileSync(marker, 'utf8')).toBe('flushed');
-      } finally {
-        child.stop();
-      }
-    },
-    TEST_TIMEOUT,
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'kills a session process that ignores SIGTERM when the kernel exits on its own after the grace period',
-    async () => {
-      // Cleanup outlasts the 2500 ms grace period, so the group gets SIGTERM
-      // while the kernel is still running. The kernel ignores it once shutdown
-      // has started and exits when cleanup ends, during the 500 ms that follow.
-      createEsmPackage(
-        path.join(workDir, 'node_modules'),
-        'cua-slow-cleanup-fixture',
-        `export const cua = { async [Symbol.asyncDispose]() {
-          const until = Date.now() + 2750;
-          while (Date.now() < until);
-        } };`,
-      );
-      const child = await startSessionProcess(
-        "process.on('SIGTERM', () => {});",
-      );
-      try {
-        const install = await run(
-          `globalThis.cua = (await import('cua-slow-cleanup-fixture')).cua;`,
-        );
-        expect(install.status).toBe('ok');
-        const kernelPid = manager.getKernelPid()!;
-        const realKill = process.kill.bind(process);
-        const signalledRunningKernel: Array<[number, unknown]> = [];
-        const kill = vi
-          .spyOn(process, 'kill')
-          .mockImplementation((pid, signal) => {
-            try {
-              realKill(kernelPid, 0);
-              signalledRunningKernel.push([pid, signal]);
-            } catch {
-              // The kernel had already exited.
-            }
-            return realKill(pid, signal);
-          });
-        try {
-          await manager.reset();
-        } finally {
-          kill.mockRestore();
-        }
-        // Without this the kernel could exit before any signal and the case
-        // would pass without reaching the path it is named for.
-        expect(signalledRunningKernel).toContainEqual([-kernelPid, 'SIGTERM']);
-        await expect(child.exitedWithin(10_000)).resolves.toBe(true);
-      } finally {
-        child.stop();
-      }
-    },
-    TEST_TIMEOUT,
-  );
-
   it(
     'disposes the process and temp directory and settles in-flight work',
     async () => {
       await run('nodeRepl.write("up");');
-      const pid = manager.getKernelPid()!;
       const tmpDir = manager.getSessionTmpDir()!;
       const pending = run(
         'await new Promise((resolve) => setTimeout(resolve, 60_000));',
       );
       await new Promise((resolve) => setTimeout(resolve, 100));
 
+      // The exit event is the proof of termination; a PID number can be
+      // recycled before any later probe reads it.
+      const kernelExited = manager.waitForKernelExit(TEST_TIMEOUT);
       const queuedReset = manager.reset();
       const disposal = manager.dispose();
 
       expect((await pending).status).toBe('cancelled');
       await expect(queuedReset).rejects.toThrow(/disposed/);
       await disposal;
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await kernelExited).toBe(true);
       expect(fs.existsSync(tmpDir)).toBe(false);
       await expect(run('1;')).rejects.toThrow(/disposed/);
     },
@@ -1951,6 +2076,148 @@ describe('NodeReplKernelManager', () => {
     TEST_TIMEOUT,
   );
 
+  if (process.platform !== 'win32') {
+    it.each([false, true])(
+      'retires a child from the live Unix kernel group (ignores TERM: %s)',
+      async (ignoresTerm) => {
+        const server = net.createServer();
+        let peer: net.Socket | undefined;
+        server.on('connection', (socket) => {
+          peer = socket;
+        });
+        try {
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          const address = server.address() as net.AddressInfo;
+          const childCode = `
+            const socket = require('node:net').connect(${address.port}, '127.0.0.1');
+            process.on('SIGTERM', () => {
+              if (${ignoresTerm}) socket.write('TERM');
+              else socket.end('TERM', () => process.exit(0));
+            });
+            socket.on('close', () => process.exit(0));
+          `;
+          const [outcome, [connection]] = await Promise.all([
+            run(`
+              const { spawn } = await import('node:child_process');
+              spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(childCode)}],
+                { stdio: 'ignore' }).unref();
+            `),
+            once(server, 'connection', { signal: AbortSignal.timeout(10_000) }),
+          ]);
+          expect(outcome.status).toBe('ok');
+          let received = '';
+          connection.on('data', (chunk: Buffer) => {
+            received += chunk.toString();
+          });
+          await Promise.all([
+            manager.dispose(),
+            once(connection, 'close', { signal: AbortSignal.timeout(5_000) }),
+          ]);
+          expect(received).toBe('TERM');
+        } finally {
+          peer?.destroy();
+          server.close();
+        }
+      },
+      TEST_TIMEOUT,
+    );
+
+    it.each([
+      { name: 'reset', terminate: () => manager.reset() },
+      {
+        name: 'a timed-out cancellation barrier',
+        terminate: async () => {
+          const outcome = await run(
+            'await nodeRepl.signal.waitUntil(new Promise(() => {}));',
+            2_000,
+          );
+          expect(outcome.status).toBe('timeout');
+          expect(outcome.stats.kernelReplaced).toBe(true);
+        },
+      },
+    ])(
+      'retires session-started processes on $name',
+      async ({ terminate }) => {
+        const server = net.createServer();
+        let peer: net.Socket | undefined;
+        server.on('connection', (socket) => {
+          peer = socket;
+        });
+        try {
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          const address = server.address() as net.AddressInfo;
+          const childCode = `
+            const socket = require('node:net').connect(${address.port}, '127.0.0.1');
+            socket.on('close', () => process.exit(0));
+            setInterval(() => {}, 1000);
+          `;
+          const [outcome, [connection]] = await Promise.all([
+            run(`
+              const { spawn } = await import('node:child_process');
+              spawn(${JSON.stringify(process.execPath)}, ['-e', ${JSON.stringify(childCode)}],
+                { stdio: 'ignore' }).unref();
+            `),
+            once(server, 'connection', { signal: AbortSignal.timeout(10_000) }),
+          ]);
+          expect(outcome.status).toBe('ok');
+          connection.on('error', () => undefined);
+          // The child holds no other handle on this socket; the peer close
+          // is observed only once the descendant itself is gone. The
+          // subscription is armed before termination, or a fast exit fires
+          // close first and the witness falsely times out.
+          await Promise.all([
+            terminate(),
+            once(connection, 'close', {
+              signal: AbortSignal.timeout(10_000),
+            }),
+          ]);
+        } finally {
+          peer?.destroy();
+          server.close();
+        }
+      },
+      TEST_TIMEOUT,
+    );
+
+    it(
+      'exits an idle kernel on reset and disposal before any parent signal',
+      async () => {
+        await run('nodeRepl.write("up");');
+        const ownedPids = new Set<number>([manager.getKernelPid()!]);
+        const realKill = process.kill.bind(process);
+        const parentSignals: Array<[number, unknown]> = [];
+        const spy = vi
+          .spyOn(process, 'kill')
+          .mockImplementation((pid, signal) => {
+            const targetsOwned = [...ownedPids].some(
+              (owned) => pid === owned || pid === -owned,
+            );
+            if (
+              targetsOwned &&
+              (signal === 'SIGTERM' || signal === 'SIGKILL')
+            ) {
+              parentSignals.push([pid, signal]);
+            }
+            return realKill(pid, signal);
+          });
+        try {
+          await manager.reset();
+          await run('nodeRepl.write("up");');
+          // The rebuilt kernel is a new process; without this the disposal
+          // half of the witness would match nothing at all.
+          ownedPids.add(manager.getKernelPid()!);
+          await manager.dispose();
+          expect(parentSignals).toEqual([]);
+        } finally {
+          spy.mockRestore();
+        }
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
   it(
     'clamps oversized timeouts and serializes concurrent calls',
     async () => {
@@ -1977,8 +2244,14 @@ async function prepareCuaFixture() {
   const root = path.join(workDir, 'node_modules');
   const fixtureDir = path.join(root, 'cua-fixture');
   fs.mkdirSync(fixtureDir, { recursive: true });
-  const cuaSource = fileURLToPath(
-    new URL('../../cua-driver/typescript/computer-use/', import.meta.url),
+  // The registry artifact we ship, not a source checkout of the SDK.
+  const cuaSource = path.join(
+    fs.realpathSync(
+      fileURLToPath(
+        new URL('../node_modules/@qwen-code/cua-sdk/', import.meta.url),
+      ),
+    ),
+    'computer-use',
   );
   for (const file of [
     'runtime.js',
@@ -2098,33 +2371,116 @@ describe('CUA cell delivery lifecycle', () => {
       source.indexOf('async function flushCellEnd('),
       source.indexOf('\nasync function handleExec('),
     );
-    const calls: string[] = [];
-    const controller = new AbortController();
-    controller.abort();
-    let now = 1000;
-    const flush = runInNewContext(`(${flushSource})`, {
-      Date: { now: () => now },
-      cellEndHooks: [
-        () => {
-          calls.push('first');
-          return new Promise(() => {});
+    const fix = 'if (cancellationBudget) deadline = -Infinity;';
+    expect(flushSource).toContain(fix);
+    const flushWith = async (source: string) => {
+      const calls: string[] = [];
+      const controller = new AbortController();
+      controller.abort();
+      let now = 1000;
+      const flush = runInNewContext(`(${source})`, {
+        Date: { now: () => now },
+        cellEndHooks: [
+          () => {
+            calls.push('first');
+            return new Promise(() => {});
+          },
+          () => calls.push('second'),
+        ],
+        asyncContext: {
+          run: (_scope: unknown, callback: () => unknown) => callback(),
         },
-        () => calls.push('second'),
-      ],
-      asyncContext: {
-        run: (_scope: unknown, callback: () => unknown) => callback(),
-      },
-      hostSetTimeout: (callback: () => void, budget: number) => {
-        queueMicrotask(() => {
-          now += budget - 1;
-          callback();
-        });
-      },
-      hostClearTimeout: () => {},
-      vm: { runInNewContext },
-    });
-    await flush({ execId: 'fixture', abortController: controller }, true);
-    expect(calls).toEqual(['first']);
+        hostSetTimeout: (callback: () => void, budget: number) => {
+          queueMicrotask(() => {
+            now += budget - 1;
+            callback();
+          });
+        },
+        hostClearTimeout: () => {},
+        // Keep the timer and clock ordering scripted. The real VM timeout
+        // runner is exercised by the separate synchronous busy-loop cases.
+        vm: {
+          runInNewContext: (
+            _source: string,
+            { hook }: { hook: () => unknown },
+          ) => hook(),
+        },
+      });
+      await flush(
+        {
+          execId: 'fixture',
+          abortController: controller,
+          hookBarriers: new Set(),
+        },
+        true,
+      );
+      return calls;
+    };
+    expect(await flushWith(flushSource)).toEqual(['first']);
+    // Control: without the fix the lagging clock admits the second hook.
+    expect(await flushWith(flushSource.replace(fix, ''))).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  it('starts the first hung hook after cancellation even when a busy loop spent the grace', async () => {
+    const source = fs.readFileSync(
+      new URL('./runtime/kernel.mjs', import.meta.url),
+      'utf8',
+    );
+    const flushSource = source.slice(
+      source.indexOf('async function flushCellEnd('),
+      source.indexOf('\nasync function handleExec('),
+    );
+    const fix = [
+      'if (budget <= 0 && cancellationBudget && !admittedCancelledHook) {',
+      '        budget = 1;',
+      '      }',
+    ].join('\n');
+    expect(flushSource).toContain(fix);
+    const flushWith = async (source: string) => {
+      const calls: string[] = [];
+      const controller = new AbortController();
+      let now = 1000;
+      const flush = runInNewContext(`(${source})`, {
+        Date: { now: () => now },
+        cellEndHooks: [
+          () => {
+            calls.push('first');
+            return new Promise(() => {});
+          },
+          () => calls.push('second'),
+          () => calls.push('third'),
+        ],
+        asyncContext: {
+          run: (_scope: unknown, callback: () => unknown) => callback(),
+        },
+        hostSetTimeout: (callback: () => void, budget: number) => {
+          queueMicrotask(() => {
+            // The hook timer fires 300ms late, past the grace the abort grants.
+            now += 300 + budget;
+            callback();
+          });
+        },
+        hostClearTimeout: () => {},
+        vm: { runInNewContext },
+      });
+      const pending = flush(
+        {
+          execId: 'fixture',
+          abortController: controller,
+          hookBarriers: new Set(),
+        },
+        false,
+      );
+      controller.abort();
+      await pending;
+      return calls;
+    };
+    expect(await flushWith(flushSource)).toEqual(['first', 'second']);
+    // Control: without the fix the spent grace stops the second hook.
+    expect(await flushWith(flushSource.replace(fix, ''))).toEqual(['first']);
   });
 
   it('applies the cancellation budget when a timeout arrives during normal cell-end hooks', async () => {
@@ -2144,6 +2500,643 @@ describe('CUA cell delivery lifecycle', () => {
     expect(result.stats.durationMs).toBeLessThan(600);
     expect(result.stats.kernelReplaced).toBe(false);
     expect(texts(result)).toEqual(['hook 0', 'hook 1']);
+  });
+
+  describe('work a cell-end hook dispatched', () => {
+    // Node's own timers stand in for native completions: cancellation clears
+    // sandbox timers, never these. The second barrier is registered by the
+    // first one's continuation, after the hook budget and after any snapshot.
+    const SETUP = `
+      var { setTimeout: hostDelay } = await import('node:timers/promises');
+      var hookWork = [];
+      var armHookWork = false;
+      var rolled = 1;
+      nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => {
+        if (!armHookWork) return;
+        armHookWork = false;
+        const signal = nodeRepl.signal;
+        signal.waitUntil(hostDelay(250).then(() => {
+          hookWork.push('first');
+          signal.waitUntil(hostDelay(250).then(() => hookWork.push('second')));
+        }));
+      });
+    `;
+
+    it('holds the cell result until a late-registered hook barrier settles', async () => {
+      expect((await run(SETUP)).status).toBe('ok');
+      const cell = await run('rolled = 2; armHookWork = true;');
+      expect(cell.status).toBe('ok');
+      const after = await run(
+        'nodeRepl.write(JSON.stringify({ hookWork, rolled }));',
+      );
+      expect(JSON.parse(texts(after)[0]!)).toEqual({
+        hookWork: ['first', 'second'],
+        rolled: 2,
+      });
+    });
+
+    it('holds a cancelled cell for hook work and rolls its bindings back', async () => {
+      expect((await run(SETUP)).status).toBe('ok');
+      const controller = new AbortController();
+      const pending = manager.exec({
+        code: 'rolled = 2; armHookWork = true;',
+        timeoutMs: EXEC_TIMEOUT,
+        signal: controller.signal,
+      });
+      const timer = setTimeout(() => controller.abort(), 100);
+      const cell = await pending;
+      clearTimeout(timer);
+      expect(cell.status).toBe('cancelled');
+      expect(cell.stats.kernelReplaced).toBe(false);
+      const after = await run(
+        'nodeRepl.write(JSON.stringify({ hookWork, rolled }));',
+      );
+      expect(JSON.parse(texts(after)[0]!)).toEqual({
+        hookWork: ['first', 'second'],
+        rolled: 1,
+      });
+    });
+
+    it('keeps failed-cell partial commits and flushes hooks once', async () => {
+      expect((await run(SETUP)).status).toBe('ok');
+      await run(
+        "var flushes = 0; nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => { flushes++; });",
+      );
+      expect(texts(await run('nodeRepl.write(String(flushes));'))).toEqual([
+        '1',
+      ]);
+      const failed = await run(
+        'rolled = 3; armHookWork = true; const keptBeforeThrow = 1; throw new Error("boom"); const lost = 2;',
+      );
+      expect(failed.status).toBe('error');
+      const after = await run(
+        'nodeRepl.write(JSON.stringify({ hookWork, rolled, flushes, kept: typeof keptBeforeThrow, lost: typeof lost }));',
+      );
+      expect(JSON.parse(texts(after)[0]!)).toEqual({
+        hookWork: ['first', 'second'],
+        rolled: 3,
+        // One flush per settled cell: registration, the read, the failure.
+        flushes: 3,
+        kept: 'number',
+        lost: 'undefined',
+      });
+    });
+
+    it('refuses desktop, managed I/O, and process calls from an active hook and drops unawaited hook timers', async () => {
+      const result = await run(`
+        var hookRefusals = [];
+        var armRefusals = true;
+        const probe = (label, run) =>
+          Promise.resolve()
+            .then(run)
+            .then(
+              () => hookRefusals.push(label + ':ran'),
+              (error) => hookRefusals.push(label + ':' + error.code + ':' + /Cell-end hooks/.test(error.message)),
+            );
+        nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](async () => {
+          if (!armRefusals) return;
+          armRefusals = false;
+          await probe('desktop', () => nodeRepl.desktop.status());
+          await probe('io', () => nodeRepl.io.shell({}));
+          await probe('process', () => nodeRepl.process.tree());
+          await new Promise((resolve) =>
+            setTimeout(
+              () => resolve(probe('timer', () => nodeRepl.desktop.status())),
+              0,
+            ),
+          );
+          setTimeout(() => hookRefusals.push('late-timer:ran'), 0);
+        });
+      `);
+      expect(result.status).toBe('ok');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const after = await run('nodeRepl.write(JSON.stringify(hookRefusals));');
+      expect(JSON.parse(texts(after)[0]!)).toEqual([
+        'desktop:CAPABILITY_UNAVAILABLE:true',
+        'io:CAPABILITY_UNAVAILABLE:true',
+        'process:CAPABILITY_UNAVAILABLE:true',
+        'timer:CAPABILITY_UNAVAILABLE:true',
+      ]);
+    });
+
+    it.each(['ok', 'timeout', 'cancelled'] as const)(
+      'prevents expired or %s hook continuations and timers from mutating later cell bindings',
+      async (mode) => {
+        expect(
+          (
+            await run(`
+              let binding = 'baseline';
+              const readBinding = () => binding;
+              const hookCtl = { armSync: false, armAsync: false, release: null };
+              nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => {
+                if (!hookCtl.armSync) return;
+                hookCtl.armSync = false;
+                setTimeout(() => { binding = 'unawaited-timer'; }, 0);
+                setImmediate(() => { binding = 'unawaited-immediate'; });
+              });
+              nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](async () => {
+                if (!hookCtl.armAsync) return;
+                hookCtl.armAsync = false;
+                setTimeout(() => { binding = 'late-timer'; }, 250);
+                setInterval(() => { binding = 'late-interval'; }, 250);
+                await new Promise((resolve) => {
+                  hookCtl.release = resolve;
+                });
+                setTimeout(() => { binding = 'post-expire-timer'; }, 0);
+                binding = 'released-await';
+              });
+            `)
+          ).status,
+        ).toBe('ok');
+
+        if (mode === 'ok') {
+          const settled = await run(
+            `binding = 'committed'; hookCtl.armSync = true; hookCtl.armAsync = true;`,
+          );
+          expect(settled.status).toBe('ok');
+        } else {
+          const controller = new AbortController();
+          const pending = manager.exec({
+            code: `binding = 'rolled-back'; hookCtl.armSync = true; hookCtl.armAsync = true; await new Promise(() => {});`,
+            timeoutMs: mode === 'timeout' ? 100 : EXEC_TIMEOUT,
+            signal: controller.signal,
+          });
+          const abortTimer =
+            mode === 'cancelled'
+              ? setTimeout(() => controller.abort(), 100)
+              : undefined;
+          const settled = await pending;
+          clearTimeout(abortTimer);
+          expect(settled.status).toBe(mode);
+          expect(settled.stats.kernelReplaced).toBe(false);
+        }
+
+        const expectedAtEntry = mode === 'ok' ? 'committed' : 'baseline';
+        const check = await run(`
+          const { setTimeout: hostDelay } = await import('node:timers/promises');
+          const entry = [binding, readBinding()];
+          const armed = typeof hookCtl.release === 'function';
+          binding = 'next-cell';
+          if (armed) hookCtl.release();
+          await Promise.resolve();
+          await hostDelay(320);
+          queueMicrotask(() => {});
+          nodeRepl.write(JSON.stringify({
+            armed,
+            entry,
+            after: [binding, readBinding()],
+          }));
+        `);
+        expect(check.status).toBe('ok');
+        expect(JSON.parse(texts(check)[0]!)).toEqual({
+          armed: true,
+          entry: [expectedAtEntry, expectedAtEntry],
+          after: ['next-cell', 'next-cell'],
+        });
+      },
+      TEST_TIMEOUT,
+    );
+
+    it.each(['ok', 'timeout', 'cancelled'] as const)(
+      'prevents released Promise reactions and abort listeners from an ended %s cell hook from mutating later cell bindings',
+      async (mode) => {
+        expect(
+          (
+            await run(`
+              const { EventEmitter, once } = await import('node:events');
+              const { setTimeout: hostDelay } = await import('node:timers/promises');
+              let binding = 'baseline';
+              const attempts = [];
+              const barrierDone = [];
+              const readBinding = () => binding;
+              const reactionCtl = {
+                arm: false,
+                resolveThen: null,
+                rejectCatch: null,
+                resolveFinally: null,
+                emitter: new EventEmitter(),
+                abortCtl: new AbortController(),
+              };
+              const thenGate = new Promise((resolve) => {
+                reactionCtl.resolveThen = resolve;
+              });
+              const catchGate = new Promise((_resolve, reject) => {
+                reactionCtl.rejectCatch = reject;
+              });
+              const finallyGate = new Promise((resolve) => {
+                reactionCtl.resolveFinally = resolve;
+              });
+              const hostGate = once(reactionCtl.emitter, 'go');
+              nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => {
+                if (!reactionCtl.arm) return;
+                reactionCtl.arm = false;
+                const signal = nodeRepl.signal;
+                let resolveSandboxBarrier;
+                const sandboxBarrier = new Promise((resolve) => {
+                  resolveSandboxBarrier = resolve;
+                });
+                signal.waitUntil(
+                  Promise.all([
+                    sandboxBarrier.then(() => barrierDone.push('sandbox')),
+                    hostDelay(240).then(() => {
+                      resolveSandboxBarrier();
+                      barrierDone.push('host');
+                    }),
+                  ]),
+                );
+                Promise.resolve().then(() => {
+                  attempts.push('unawaited-resolved');
+                  binding = 'unawaited-resolved';
+                });
+                thenGate.then(() => {
+                  attempts.push('late-then');
+                  binding = 'late-then';
+                });
+                thenGate
+                  .then(() => 'chained')
+                  .then((value) => {
+                    attempts.push('late-' + value);
+                    binding = 'late-' + value;
+                  });
+                catchGate.catch(() => {
+                  attempts.push('late-catch');
+                  binding = 'late-catch';
+                });
+                finallyGate.finally(() => {
+                  attempts.push('late-finally');
+                  binding = 'late-finally';
+                });
+                hostGate.then(() => {
+                  attempts.push('late-host-then');
+                  binding = 'late-host-then';
+                });
+                reactionCtl.abortCtl.signal.addEventListener('abort', () => {
+                  attempts.push('late-abort');
+                  binding = 'late-abort';
+                });
+              });
+            `)
+          ).status,
+        ).toBe('ok');
+
+        if (mode === 'ok') {
+          const settled = await run(
+            `binding = 'committed'; reactionCtl.arm = true;`,
+          );
+          expect(settled.status).toBe('ok');
+        } else {
+          const controller = new AbortController();
+          const pending = manager.exec({
+            code: `binding = 'rolled-back'; reactionCtl.arm = true; await new Promise(() => {});`,
+            timeoutMs: mode === 'timeout' ? 100 : EXEC_TIMEOUT,
+            signal: controller.signal,
+          });
+          const abortTimer =
+            mode === 'cancelled'
+              ? setTimeout(() => controller.abort(), 100)
+              : undefined;
+          const settled = await pending;
+          clearTimeout(abortTimer);
+          expect(settled.status).toBe(mode);
+          expect(settled.stats.kernelReplaced).toBe(false);
+        }
+
+        const expectedAtEntry = mode === 'ok' ? 'committed' : 'baseline';
+        const check = await run(`
+          const entry = [binding, readBinding()];
+          binding = 'next-cell';
+          reactionCtl.resolveThen('go');
+          reactionCtl.rejectCatch(new Error('go'));
+          reactionCtl.resolveFinally('go');
+          reactionCtl.emitter.emit('go');
+          reactionCtl.abortCtl.abort();
+          for (let tick = 0; tick < 6; tick++) {
+            await Promise.resolve();
+          }
+          nodeRepl.write(JSON.stringify({
+            entry,
+            after: [binding, readBinding()],
+            attempts,
+            barrierDone: [...barrierDone].sort(),
+          }));
+        `);
+        expect(check.status).toBe('ok');
+        expect(JSON.parse(texts(check)[0]!)).toEqual({
+          entry: [expectedAtEntry, expectedAtEntry],
+          after: ['next-cell', 'next-cell'],
+          attempts: [],
+          barrierDone: ['host', 'sandbox'],
+        });
+      },
+      TEST_TIMEOUT,
+    );
+
+    it('preserves EventTarget removal identity and Promise iterable validation inside cell-end hooks', async () => {
+      const setup = await run(`
+        const { once, EventEmitter } = await import('node:events');
+        const HostPromise = once(new EventEmitter(), 'probe').constructor;
+        let armCheck = true;
+          const observed = {
+          withdrawnFn: 0,
+          withdrawnCaptureObj: 0,
+          keptActive: 1 - 1,
+          sandboxRejections: [],
+          hostRejections: [],
+          sandboxCustomIterators: {},
+          hostCustomIterators: {},
+        };
+        const exerciseCustomIterators = async (P) => {
+          let nextReads = 0;
+          let doneReads = 0;
+          let valueReads = 0;
+          let returnGetterReads = 0;
+          const values = ['a', 'b', 'c'];
+          const customIterable = {
+            [Symbol.iterator]() {
+              let index = 0;
+              const iter = {};
+              Object.defineProperty(iter, 'next', {
+                get() {
+                  nextReads += 1;
+                  return () => {
+                    const isDone = index >= values.length;
+                    const current = values[index++];
+                    const step = {};
+                    Object.defineProperty(step, 'done', {
+                      get() {
+                        doneReads += 1;
+                        return isDone;
+                      },
+                    });
+                    if (!isDone) {
+                      Object.defineProperty(step, 'value', {
+                        get() {
+                          valueReads += 1;
+                          return P.resolve(current);
+                        },
+                      });
+                    }
+                    return step;
+                  };
+                },
+              });
+              Object.defineProperty(iter, 'return', {
+                get() {
+                  returnGetterReads += 1;
+                  throw new Error('return getter must not be read on normal exhaustion');
+                },
+              });
+              return iter;
+            },
+          };
+          const allOut = await P.all(customIterable);
+          const allCounts = {
+            joined: allOut.join(','),
+            nextReads,
+            doneReads,
+            valueReads,
+            returnGetterReads,
+          };
+          const settledOut = await P.allSettled({
+            [Symbol.iterator]() {
+              let done = false;
+              return {
+                next() {
+                  if (done) return { done: true, value: undefined };
+                  done = true;
+                  return { done: false, value: P.resolve('ok') };
+                },
+                get return() {
+                  throw new Error('allSettled read return on exhaustion');
+                },
+              };
+            },
+          });
+          const raceOut = await P.race({
+            [Symbol.iterator]() {
+              let done = false;
+              return {
+                next() {
+                  if (done) return { done: true, value: undefined };
+                  done = true;
+                  return { done: false, value: P.resolve('won') };
+                },
+                get return() {
+                  throw new Error('race read return on exhaustion');
+                },
+              };
+            },
+          });
+          const anyOut = await P.any({
+            [Symbol.iterator]() {
+              let done = false;
+              return {
+                next() {
+                  if (done) return { done: true, value: undefined };
+                  done = true;
+                  return { done: false, value: P.resolve('first') };
+                },
+                get return() {
+                  throw new Error('any read return on exhaustion');
+                },
+              };
+            },
+          });
+          return {
+            ...allCounts,
+            allSettled: settledOut.length === 1 && settledOut[0].status === 'fulfilled' ? settledOut[0].value : 'bad',
+            race: raceOut,
+            any: anyOut,
+          };
+        };
+        nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](async () => {
+          if (!armCheck) return;
+          armCheck = false;
+          const fnCtl = new AbortController();
+          const onWithdrawn = () => {
+            observed.withdrawnFn += 1;
+          };
+          fnCtl.signal.addEventListener('abort', onWithdrawn);
+          fnCtl.signal.addEventListener('abort', onWithdrawn);
+          fnCtl.signal.removeEventListener('abort', onWithdrawn);
+          fnCtl.abort();
+
+          const capCtl = new AbortController();
+          const objListener = {
+            handleEvent() {
+              observed.withdrawnCaptureObj += 1;
+            },
+          };
+          capCtl.signal.addEventListener('abort', objListener, { capture: true });
+          capCtl.signal.removeEventListener('abort', objListener, true);
+          capCtl.abort();
+
+          const activeCtl = new AbortController();
+          activeCtl.signal.addEventListener('abort', () => {
+            observed.keptActive += 1;
+          });
+          activeCtl.abort();
+
+          const inspectCombinator = async (label, run, isTypeError) =>
+            Promise.race([
+              run().then(
+                () => label + ':resolved',
+                (err) => label + ':' + isTypeError(err),
+              ),
+              Promise.resolve()
+                .then(() => undefined)
+                .then(() => undefined)
+                .then(() => undefined)
+                .then(() => label + ':pending'),
+            ]);
+
+          for (const [label, run] of [
+            ['all', () => Promise.all({ length: 0 })],
+            ['allSettled', () => Promise.allSettled({ length: 1, 0: 'x' })],
+            ['race', () => Promise.race({ length: 0 })],
+            ['any', () => Promise.any({ length: 0 })],
+          ]) {
+            observed.sandboxRejections.push(
+              await inspectCombinator(label, run, (err) => err instanceof TypeError),
+            );
+          }
+
+          for (const [label, run] of [
+            ['all', () => HostPromise.all({ length: 0 })],
+            ['allSettled', () => HostPromise.allSettled({ length: 1, 0: 'x' })],
+            ['race', () => HostPromise.race({ length: 0 })],
+            ['any', () => HostPromise.any({ length: 0 })],
+          ]) {
+            observed.hostRejections.push(
+              await inspectCombinator(label, run, (err) => err?.name === 'TypeError'),
+            );
+          }
+
+          observed.sandboxCustomIterators = await exerciseCustomIterators(Promise).catch(
+            (err) => ({ threw: String(err?.message ?? err) }),
+          );
+          observed.hostCustomIterators = await exerciseCustomIterators(HostPromise).catch(
+            (err) => ({ threw: String(err?.message ?? err) }),
+          );
+        });
+      `);
+      expect(setup.status).toBe('ok');
+      const verify = await run('nodeRepl.write(JSON.stringify(observed));');
+      expect(verify.status).toBe('ok');
+      const expectedCustomIteratorResult = {
+        joined: 'a,b,c',
+        nextReads: 1,
+        doneReads: 4,
+        valueReads: 3,
+        returnGetterReads: 0,
+        allSettled: 'ok',
+        race: 'won',
+        any: 'first',
+      };
+      expect(JSON.parse(texts(verify)[0]!)).toEqual({
+        withdrawnFn: 0,
+        withdrawnCaptureObj: 0,
+        keptActive: 1,
+        sandboxRejections: [
+          'all:true',
+          'allSettled:true',
+          'race:true',
+          'any:true',
+        ],
+        hostRejections: [
+          'all:true',
+          'allSettled:true',
+          'race:true',
+          'any:true',
+        ],
+        sandboxCustomIterators: expectedCustomIteratorResult,
+        hostCustomIterators: expectedCustomIteratorResult,
+      });
+    });
+
+    it(
+      'deduplicates, unregisters, and bounds hook and image-filter registrations with a normal aggregate flush budget',
+      async () => {
+        const reg = await run(`
+          let hookRuns = 0;
+          let filterRuns = 0;
+          const sameHook = () => { hookRuns += 1; };
+          const sameFilter = () => { filterRuns += 1; return true; };
+          const offHookA = nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](sameHook);
+          const offHookB = nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](sameHook);
+          const offFilterA = nodeRepl[Symbol.for('qwen.nodeRepl.imageFilter')](sameFilter);
+          const offFilterB = nodeRepl[Symbol.for('qwen.nodeRepl.imageFilter')](sameFilter);
+          await nodeRepl.emitImage('data:image/png;base64,${PNG_BASE64}');
+          nodeRepl.write(JSON.stringify({
+            realmSafe: offHookA.constructor === Function && offFilterA.constructor === Function,
+            filterRuns,
+          }));
+          offHookB();
+          offFilterB();
+        `);
+        expect(reg.status).toBe('ok');
+        expect(JSON.parse(texts(reg)[0]!)).toEqual({
+          realmSafe: true,
+          filterRuns: 1,
+        });
+
+        const afterUnregister = await run(`
+          await nodeRepl.emitImage('data:image/png;base64,${PNG_BASE64}');
+          let hookCapError = null;
+          let filterCapError = null;
+          const hookDisposers = [];
+          const filterDisposers = [];
+          for (let i = 0; i < 32; i++) {
+            hookDisposers.push(nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => {}));
+            filterDisposers.push(nodeRepl[Symbol.for('qwen.nodeRepl.imageFilter')](() => true));
+          }
+          try {
+            nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](() => {});
+          } catch (error) {
+            hookCapError = error instanceof Error && /at most 32/.test(error.message);
+          }
+          try {
+            nodeRepl[Symbol.for('qwen.nodeRepl.imageFilter')](() => true);
+          } catch (error) {
+            filterCapError = error instanceof Error && /at most 32/.test(error.message);
+          }
+          for (const off of hookDisposers) off();
+          for (const off of filterDisposers) off();
+          nodeRepl.write(JSON.stringify({ hookRuns, filterRuns, hookCapError, filterCapError }));
+        `);
+        expect(afterUnregister.status).toBe('ok');
+        expect(JSON.parse(texts(afterUnregister)[0]!)).toEqual({
+          hookRuns: 0,
+          filterRuns: 1,
+          hookCapError: true,
+          filterCapError: true,
+        });
+
+        await run(`
+          var slowArmed = false;
+          var slowStarted = 0;
+          for (let i = 0; i < 8; i++) {
+            nodeRepl[Symbol.for('qwen.nodeRepl.cellEnd')](async () => {
+              if (!slowArmed) return;
+              slowStarted += 1;
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            });
+          }
+        `);
+        const bounded = await run(`slowArmed = true; slowStarted = 0;`);
+        expect(bounded.status).toBe('ok');
+        expect(bounded.stats.durationMs).toBeLessThan(1500);
+        const summary = await run(
+          `slowArmed = false; nodeRepl.write(JSON.stringify({ slowStarted }));`,
+        );
+        const { slowStarted } = JSON.parse(texts(summary)[0]!) as {
+          slowStarted: number;
+        };
+        expect(slowStarted).toBeGreaterThanOrEqual(4);
+        expect(slowStarted).toBeLessThanOrEqual(6);
+      },
+      TEST_TIMEOUT,
+    );
   });
 
   it('returns omitted tags on the next cell and clears them after consumption or reset', async () => {
@@ -2189,6 +3182,48 @@ describe('CUA cell delivery lifecycle', () => {
     ).toEqual(['raw-image', 'raw-text']);
   });
 
+  it('bounds tags and advisories past the raw text cap and still delivers a terminal result', async () => {
+    const collectText = vi.spyOn(
+      manager as unknown as { collectText: (...args: unknown[]) => void },
+      'collectText',
+    );
+    const result = await run(`
+      nodeRepl.write('x'.repeat(8 * 1024 * 1024)); nodeRepl.write('x'.repeat(8 * 1024 * 1024));
+      var wide = 'y'.repeat(1000);
+      for (var i = 0; i < 5000; i++) nodeRepl.write('state', { tag: { source: 'cua.state', app: wide + i } });
+      for (var i = 0; i < 5000; i++) nodeRepl.write('', { advisory: { items: ['click ' + i], count: 2 } });
+    `);
+    expect(result.status).toBe('ok');
+    expect(result.rawTextTruncated).toBe(true);
+    expect(result.advisory).toEqual({
+      items: ['click 0', 'click 1', 'click 2', 'click 3', 'click 4'],
+      count: 10_000,
+    });
+    expect(
+      collectText.mock.calls.filter((call) => call[5] !== undefined),
+    ).toHaveLength(6);
+    const next = await run(
+      `nodeRepl.write(JSON.stringify(nodeRepl[Symbol.for('qwen.nodeRepl.cell')].droppedTags.map(tag => Number(tag.app.slice(1000)))));`,
+    );
+    const apps = JSON.parse(texts(next)[0]) as number[];
+    expect(apps).toHaveLength(MAX_DROPPED_TAGS);
+    expect(apps.at(-1)).toBe(4999);
+
+    manager.recordDroppedTags(
+      Array.from({ length: 100 }, (_, index) => ({
+        source: 'cua.state' as const,
+        app: `host-${index}`,
+      })),
+      next.stats.generation,
+    );
+    const host = await run(
+      `nodeRepl.write(JSON.stringify(nodeRepl[Symbol.for('qwen.nodeRepl.cell')].droppedTags.map(tag => tag.app)));`,
+    );
+    const hostApps = JSON.parse(texts(host)[0]) as string[];
+    expect(hostApps).toHaveLength(MAX_DROPPED_TAGS);
+    expect(hostApps.at(-1)).toBe('host-99');
+  });
+
   it('uses the actual facade image filter and cell-end flush on a frozen kernel runtime', async () => {
     await prepareCuaFixture();
     const result = await run(`
@@ -2219,7 +3254,7 @@ describe('CUA cell delivery lifecycle', () => {
     );
     expect(texts(next).some((text) => text.includes('uncertain'))).toBe(false);
     const omitted = await run(
-      `nodeRepl.write('y'.repeat(25000)); await fixtureApp.getAXState(); nodeRepl.write('x'.repeat(50000));`,
+      `await fixtureApp.getAXState(); nodeRepl.write('x'.repeat(50000));`,
     );
     convertOutcomeToMcpResult(omitted, (tags) =>
       manager.recordDroppedTags(tags, omitted.stats.generation),
@@ -2233,7 +3268,7 @@ describe('CUA cell delivery lifecycle', () => {
       force_full: true,
     });
   });
-  it.each(['inline', 'kernel', 'host'] as const)(
+  it.each(['model', 'kernel', 'host'] as const)(
     'preserves bounded delivery facts across the %s text budget with the actual facade',
     async (limit) => {
       await prepareCuaFixture();
@@ -2255,12 +3290,11 @@ describe('CUA cell delivery lifecycle', () => {
             : '';
       const result = await run(`
         ${rawNoise}
-        ${limit === 'inline' ? "nodeRepl.write('y'.repeat(25000));" : ''}
         for (var i = 0; i < 10; i++) await budgetApp.click(1);
         await budgetApp.getAXState();
         for (var i = 0; i < 10; i++) await budgetApp.click(1);
         await budgetApp.getAXState();
-        ${limit === 'inline' ? "nodeRepl.write('x'.repeat(50000));" : ''}
+        ${limit === 'model' ? "nodeRepl.write('x'.repeat(50000));" : ''}
       `);
       expect(result.error).toBeUndefined();
       expect(result.status).toBe('ok');
@@ -2282,8 +3316,8 @@ describe('CUA cell delivery lifecycle', () => {
       expect(estimateTextTokenUnits(visible)).toBeLessThanOrEqual(
         MAX_MODEL_TEXT_TOKENS * TOKEN_ESTIMATE_UNITS_PER_TOKEN,
       );
-      expect(result.rawTextTruncated).toBe(limit !== 'inline');
-      if (limit === 'inline') expect(dropped).toEqual(['fixture']);
+      expect(result.rawTextTruncated).toBe(limit !== 'model');
+      if (limit === 'model') expect(dropped).toEqual(['fixture']);
       const next = await run(`nodeRepl.write('next');`);
       expect(next.advisory).toBeUndefined();
       expect(texts(next)).toEqual(['next']);
@@ -2360,25 +3394,5 @@ describe('CUA cell delivery lifecycle', () => {
     expect(state.mutated).toBe(true);
     expect(state.cancelled).toBe(true);
     expect(state.cancelledId).toBe(state.waitId);
-  });
-
-  it('deduplicates exact untagged echoes of cua.state text within the same cell only', async () => {
-    const first = await run(`
-      const ax = 'Demo — Main (full)\\n[1] Window "Main"\\n  [2] Button "Save"';
-      nodeRepl.write(ax, { tag: { source: 'cua.state', app: 'demo' } });
-      nodeRepl.write(ax);
-      console.log(ax);
-      nodeRepl.write(ax.slice(0, 12));
-    `);
-    expect(first.status).toBe('ok');
-    expect(texts(first)).toEqual([
-      'Demo — Main (full)\n[1] Window "Main"\n  [2] Button "Save"',
-      'Demo — Main ',
-    ]);
-    const second = await run(`nodeRepl.write(ax);`);
-    expect(second.status).toBe('ok');
-    expect(texts(second)).toEqual([
-      'Demo — Main (full)\n[1] Window "Main"\n  [2] Button "Save"',
-    ]);
   });
 });

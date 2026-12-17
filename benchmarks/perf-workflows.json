@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "workflowId": "one-output-line",
+  "description": "Complete-workflow client budget for one output line. A calibration run uses warmups, blocks and samplesPerBlock below; a qualification run widens them and binds a frozen set.",
+  "script": "Start-Sleep -Milliseconds 100; Write-Output READY",
+  "completionEvent": "useful-output",
+  "pollCadenceMs": 50,
+  "warmups": 2,
+  "blocks": 3,
+  "samplesPerBlock": 5,
+  "variants": {
+    "legacy": "poll-wait",
+    "candidate": "wait-version"
+  }
+}

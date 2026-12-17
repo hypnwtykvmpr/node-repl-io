@@ -14,6 +14,7 @@ import { NodeReplKernelManager } from './kernel-manager.js';
 import { NodeReplSecurityPolicy } from './security-policy.js';
 import { convertOutcomeToMcpResult } from './output-adapter.js';
 import { createDebugLogger } from './debug-log.js';
+import { desktopLeaseCoordinator } from './io/desktop-lease.js';
 
 const debugLogger = createDebugLogger('NODE_REPL');
 
@@ -35,12 +36,11 @@ export interface NodeReplServerContext {
 
 const JS_DESCRIPTION =
   'Execute JavaScript in a persistent Node.js session with top-level await. ' +
-  'The first call preloads global cua and displays runtime documentation. ' +
-  'On the first invocation, call only cua.getState() or cua.getApp(name), then read the returned documentation before continuing. Use cua.rewriteDocumentation() ' +
+  'Your code runs on the first call and any output is returned. The global cua facade and its runtime documentation load alongside that output. Use cua.rewriteDocumentation() ' +
   'after context compaction. Use nodeRepl.write(value) for explicit output.';
 
 export const NODE_REPL_INSTRUCTIONS =
-  'Use js for persistent JavaScript and follow the runtime documentation returned on the first call.';
+  'Use js for persistent JavaScript. The first call includes runtime documentation alongside your cell output.';
 
 /**
  * Read the package version at runtime so it cannot drift from package.json.
@@ -82,11 +82,11 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       await manager.addModuleRoot(root);
   })();
   void initialized.catch(() => undefined);
-  let active: { controller: AbortController; done: Promise<void> } | undefined;
+  let active: AbortController | undefined;
 
   const server = new McpServer(
     { name: 'node-repl', version: resolvePackageVersion() },
-    { instructions: NODE_REPL_INSTRUCTIONS },
+    { instructions: NODE_REPL_INSTRUCTIONS, maxToolInputElements: 100_000 },
   );
 
   server.registerTool(
@@ -118,53 +118,38 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       },
     },
     async ({ code, timeout_ms, title }, extra): Promise<CallToolResult> => {
-      // Cancellation reaches the client before the kernel finishes cleanup.
-      // Only a cancelled call can be waited out; reject normal concurrent calls.
-      if (active?.controller.signal.aborted) await active.done;
-      if (extra.signal.aborted) return cellError('Execution was cancelled.');
       if (active)
         return cellError(
           'A js call is already running. Wait for its terminal result.',
         );
       if (title) debugLogger.debug(`exec cell: ${title}`);
       const controller = new AbortController();
-      let releaseDone!: () => void;
-      const done = new Promise<void>((resolve) => {
-        releaseDone = resolve;
-      });
-      active = { controller, done };
+      active = controller;
       const onAbort = () => controller.abort();
       extra.signal.addEventListener('abort', onAbort, { once: true });
+      if (extra.signal.aborted) controller.abort();
       try {
         await initialized;
+        // Legacy Computer Use is ungated: a desktop coordinator running in this
+        // process treats every legacy cell as input outside its lease.
+        desktopLeaseCoordinator()?.noteExternalInput({ source: 'legacy' });
         const outcome = await manager.exec({
           code,
           timeoutMs: timeout_ms ?? DEFAULT_TIMEOUT_MS,
+          maxTimeoutMs: MAX_TIMEOUT_MS,
           signal: controller.signal,
         });
-        const generation = outcome.stats.generation;
-        if (extra.signal.aborted) {
-          // A cancelled transport does not deliver even fully rendered state.
-          for (const { tag } of outcome.events) {
-            if (tag) manager.recordDroppedTags([tag], generation);
-          }
-          return cellError('Execution was cancelled.');
-        }
-        return convertOutcomeToMcpResult(
-          outcome,
-          (tags) => manager.recordDroppedTags(tags, generation),
-          controller.signal.aborted
-            ? undefined
-            : (parts) => manager.saveOutput(parts, generation),
+        return convertOutcomeToMcpResult(outcome, (tags) =>
+          manager.recordDroppedTags(tags, outcome.stats.generation),
         );
       } catch (error) {
         return cellError(
           error instanceof Error ? error.message : String(error),
         );
       } finally {
+        desktopLeaseCoordinator()?.noteExternalInput({ source: 'legacy' });
         extra.signal.removeEventListener('abort', onAbort);
-        active = undefined;
-        releaseDone();
+        if (active === controller) active = undefined;
       }
     },
   );
@@ -184,7 +169,7 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
       inputSchema: {},
     },
     async (): Promise<CallToolResult> => {
-      active?.controller.abort();
+      active?.abort();
       try {
         await initialized;
         await manager.reset();
@@ -207,7 +192,7 @@ export function createNodeReplMcpServer(context: NodeReplServerContext): {
   return {
     server,
     async dispose() {
-      active?.controller.abort();
+      active?.abort();
       await manager.dispose();
     },
   };

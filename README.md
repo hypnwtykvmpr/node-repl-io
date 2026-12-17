@@ -1,101 +1,35 @@
-# Open Computer Use
+# node-repl-io
 
-[中文](README.zh-CN.md)
+Run persistent JavaScript and manage subprocess I/O from an MCP client. You connect over stdio as `node-repl`.
 
-Computer Use and Browser Use runtimes for AI agents. This repository contains
-the native desktop driver, TypeScript and Python SDKs, a persistent JavaScript
-MCP server, and the Chrome extension. They can run independently of Qwen Code.
+- Keep variables and loaded modules between JavaScript calls in the same session.
+- Start commands and pipelines, read and write their streams, and check when output and cleanup finish.
+- Use browser and desktop tools through the CUA SDK, which is installed as a dependency.
 
-This is the **0.28 development snapshot** extracted from Qwen Code, including
-the Windows fixes. It is not a new stable release. See the
-[migration record](docs/design/standalone-cu-bu.md) and
-[source inventory](docs/source-snapshot.json). The former implementation remains
-in [Git history](https://github.com/QwenLM/open-computer-use/tree/f238d1bc85b53bd785d2618d4fbb5d2402207c7a).
+## Install from this repository
 
-## Components
+This server installs from source. The npm package `@qwen-code/node-repl-mcp` belongs to the upstream Qwen project rather than this repository, so `npm install @qwen-code/node-repl-mcp` gives you upstream's server, not this one.
 
-| Component                                 | Entry point                                                     | Version |
-| ----------------------------------------- | --------------------------------------------------------------- | ------- |
-| Native desktop runtime, CLI and MCP       | [cua-driver](packages/cua-driver/README.md)                     | 0.33.0  |
-| TypeScript Computer Use SDK               | [@qwen-code/cua-sdk](packages/cua-driver/typescript/README.md)  | 0.33.0  |
-| Browser Use SDK and native messaging host | [@qwen-code/browser-use](packages/browser-use/README.md)        | 0.33.0  |
-| Persistent JavaScript MCP server          | [@qwen-code/node-repl-mcp](packages/node-repl/README.md)        | 0.33.0  |
-| Chrome extension                          | [@qwen-code/chrome-bridge](packages/chrome-extension/README.md) | 0.26.7  |
-| Python SDK                                | [cua-driver Python](packages/cua-driver/python/README.md)       | 0.20.0  |
-
-Package names, executable names and extension identity are preserved for existing
-consumers. Qwen Code's own dependency switch is a separate change.
-
-## Build from source
-
-Use Node.js 22 or later with Corepack, Rustup, Python 3 and a native C/C++ compiler.
-On macOS, install Xcode Command Line Tools. On Linux, install `build-essential`,
-`pkg-config`, `libx11-dev`, `libxi-dev`, `libxtst-dev` and `libxext-dev`.
-On Windows, use the Visual Studio C++ build tools and Windows SDK.
+You need Node.js 22.13 or newer (Node 26 is the tested baseline), Corepack, a Rust toolchain from [rustup](https://rustup.rs), and the host's C build tools. Node 25 and later no longer include Corepack; install it with `npm install -g corepack`. Setup fetches packages, crates and the CUA desktop runtime, so it needs network access.
 
 ```sh
-git clone https://github.com/QwenLM/open-computer-use.git
-cd open-computer-use
-corepack pnpm install --frozen-lockfile
-npm run build
-npm run build:native
-npm run stage:uniffi --workspace=@qwen-code/cua-sdk
+git clone https://github.com/hypnwtykvmpr/node-repl-io.git
+cd node-repl-io
+npm run setup
 ```
 
-The workspace pins pnpm and Rust versions. The source SDK install skips release
-downloads; `stage:uniffi` stages the locally built library and builds its Node
-adapter. A local macOS build is for the host architecture, not a universal release.
+Setup installs the locked dependencies, builds the native worker, checks both entry points, and prints one client configuration. If a local hub answers as `node-repl`, setup points the client there. Run `npm run doctor` to check the local build. See the [source setup guide](SETUP.md) for shared hubs, client settings, upgrades and removal. The [server guide](packages/node-repl/README.md) describes the tools.
 
-## Connect an MCP host
+## Supported hosts
 
-After building, configure any stdio MCP client with the absolute Node executable
-and server path:
+Release qualification for managed I/O covers Windows x64 and macOS on Apple silicon. CI builds and tests Linux x64 and arm64, Windows arm64 and macOS on Intel as well, and those builds report `development-unqualified` in `io_capabilities`. On the two Linux targets the workflow compiles the native worker and runs the typecheck, unit, cargo, io and io-probe lanes on hosted machines, but no physical release target ever exercises them, so Linux is development-unqualified and not release-qualified. The standard JavaScript server runs wherever Node.js does.
 
-```json
-{
-  "mcpServers": {
-    "computer-use": {
-      "command": "/absolute/path/to/node",
-      "args": [
-        "/absolute/path/to/open-computer-use/packages/node-repl/dist/index.js"
-      ]
-    }
-  }
-}
-```
+## Check changes
 
-The server provides `js` and `js_reset`. Its JavaScript session preloads `cua`
-and supplies the API documentation. Desktop access uses the operating system's
-normal permissions. Browser Use additionally needs the
-[extension and native host setup](packages/chrome-extension/README.md).
-For direct native MCP or SDK usage, follow the component documentation above.
+`npm run typecheck` covers the package, and `npm run typecheck:io --workspace=@qwen-code/node-repl-mcp` covers the I/O tests and harness. Run `git config --local core.hooksPath .githooks` in your clone to switch on the staged whitespace, format and encoding checks.
 
-## Develop and verify
+A managed server admits up to 16 sessions by default. Code-only sessions expire after 10 minutes of inactivity. See [Several agents on one machine](SETUP.md#several-agents-on-one-machine) for settings and capacity diagnostics.
 
-```sh
-npm run typecheck
-npm test
-npm run test:contracts
-npm run smoke:mcp
-npm run check:native
-```
+## Provenance
 
-See [contributing](CONTRIBUTING.md), [architecture](docs/ARCHITECTURE.md) and
-[release operations](docs/CICD.md).
-
-## Platform and release status
-
-Desktop automation supports macOS, Windows and Linux X11/XWayland. Native Wayland
-is not supported. Browser Use native-host registration currently supports macOS
-and Linux; Windows Browser Use registration is not implemented.
-
-The 0.28 development snapshot has an unresolved macOS native crash investigation.
-Migration validation does not establish that this crash is fixed. Public npm
-packages and native 0.28 release assets must be published and their repository
-signing/trusted-publisher settings configured before release-install commands can
-be used. This content migration does not publish those artifacts.
-
-## License
-
-The repository uses [Apache-2.0](LICENSE), with component-specific MIT and MPL-2.0
-notices retained. See [NOTICE](NOTICE) and each package's license files.
+The Node REPL MCP server comes from Qwen Code, and upstream now develops it in [QwenLM/open-computer-use](https://github.com/QwenLM/open-computer-use). This release incorporates the Node REPL changes from upstream version 0.29.0 ([dd5eeb97](https://github.com/QwenLM/open-computer-use/commit/dd5eeb971b21f86d328b04fa573ff3b9d5a85f80)) and builds on the [Qwen Code](https://github.com/QwenLM/qwen-code) snapshot [744a0f75](https://github.com/QwenLM/qwen-code/commit/744a0f75cb865c4901408424853e8b9ccf2644b6). hypnwtyk developed the managed I/O subsystem and native worker, and adapted the REPL for this repository. We check upstream for changes before each release. Change notices are in [NOTICE](NOTICE), and the Apache 2.0 terms are in [LICENSE](LICENSE).

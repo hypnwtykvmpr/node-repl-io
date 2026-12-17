@@ -21,10 +21,11 @@ import {
   runLaunchctl,
   uninstallLaunchAgent,
 } from './launchd.js';
+import { readRelayInstallProblems, seedRelayHome } from './relay-lock.js';
 import {
   createRecordStore,
   ownsRelayProcess,
-  packageVersion,
+  packageRoot,
   runAgent,
 } from './runtime.js';
 
@@ -33,9 +34,10 @@ const USAGE = `Usage: node-repl-mcp desktop-relay <command>
 Lets a remote Qwen Code session use this computer through node_repl.
 
 Commands:
-  install [--home <dir>] [--package <spec>] [--cua-sdk-version <version>]
+  install [--home <dir>] [--package <spec>]
       Install the runtime and register the loopback socket with launchd (macOS).
-      --package installs node-repl-mcp from another npm spec, e.g. a packed tarball.
+      Dependencies come from the lock this build was qualified with; an install that differs from it is not registered.
+      --package installs node-repl-mcp from another spec, e.g. a packed tarball of this build. By default the relay installs the package it runs from.
   uninstall [--home <dir>] [--purge]
       Unregister the socket; --purge also deletes the runtime.
   status [--home <dir>]
@@ -91,7 +93,36 @@ function npmInvocation(): { command: string; args: string[] } {
   return { command: 'npm', args: [] };
 }
 
+/**
+ * npm arguments for the relay runtime install. --install-links copies a local
+ * package directory instead of symlinking it, so the registered relay keeps
+ * working after the build checkout or an npx cache it came from is removed.
+ */
+export function relayInstallArgs(
+  home: string,
+  packageSpec: string,
+  sdkVersion: string,
+): string[] {
+  return [
+    'install',
+    '--prefix',
+    home,
+    '--no-audit',
+    '--no-fund',
+    '--save-exact',
+    '--install-links',
+    packageSpec,
+    `@qwen-code/cua-sdk@${sdkVersion}`,
+  ];
+}
+
 function install(args: string[]): number {
+  if (args.includes('--cua-sdk-version')) {
+    process.stderr.write(
+      `--cua-sdk-version is no longer supported: the relay installs only the qualified @qwen-code/cua-sdk ${DESKTOP_RELAY_CUA_SDK_VERSION}.\n`,
+    );
+    return 1;
+  }
   if (process.platform !== 'darwin') {
     process.stderr.write(
       'desktop-relay install supports macOS only for now: it registers a launchd socket.\n',
@@ -99,54 +130,42 @@ function install(args: string[]): number {
     return 1;
   }
   const home = homeFrom(args);
-  const sdkVersion =
-    flag(args, '--cua-sdk-version') ?? DESKTOP_RELAY_CUA_SDK_VERSION;
-  // By default the published copy of this very version; an unreleased build
-  // passes its packed tarball instead.
-  const packageSpec =
-    flag(args, '--package') ?? `@qwen-code/node-repl-mcp@${packageVersion()}`;
+  const sdkVersion = DESKTOP_RELAY_CUA_SDK_VERSION;
+  // By default this build's own package directory; --package overrides it,
+  // for example with a packed tarball.
+  const packageSpec = flag(args, '--package') ?? packageRoot();
   if (fs.existsSync(home) && !isRelayHome(home)) {
     process.stderr.write(
       `Refusing to install into ${home}: the directory already exists and is not a desktop relay runtime directory.\n`,
     );
     return 1;
   }
-  fs.mkdirSync(home, { recursive: true });
-  const manifest = path.join(home, 'package.json');
-  // A manifest of its own keeps `npm install --prefix` from walking up into
-  // whatever project happens to contain the home directory.
-  if (!fs.existsSync(manifest)) {
-    fs.writeFileSync(
-      manifest,
-      `${JSON.stringify(
-        { name: 'qwen-desktop-relay-runtime', private: true, type: 'module' },
-        null,
-        2,
-      )}\n`,
-    );
-  }
+  // A manifest of its own also keeps `npm install --prefix` from walking up
+  // into whatever project happens to contain the home directory.
+  seedRelayHome(home);
   process.stdout.write(
     `Installing ${packageSpec} and @qwen-code/cua-sdk@${sdkVersion} into ${home}\n`,
   );
   const npm = npmInvocation();
   const result = spawnSync(
     npm.command,
-    [
-      ...npm.args,
-      'install',
-      '--prefix',
-      home,
-      '--no-audit',
-      '--no-fund',
-      '--save-exact',
-      packageSpec,
-      `@qwen-code/cua-sdk@${sdkVersion}`,
-    ],
+    [...npm.args, ...relayInstallArgs(home, packageSpec, sdkVersion)],
     { stdio: 'inherit' },
   );
   if (result.status !== 0) {
     process.stderr.write(
       `npm install failed${result.error ? `: ${result.error.message}` : ''}\n`,
+    );
+    return 1;
+  }
+  const problems = readRelayInstallProblems(home);
+  if (problems.length > 0) {
+    process.stderr.write(
+      [
+        'The installed runtime differs from the dependency lock this build was qualified with, so the relay was not registered:',
+        ...problems.map((problem) => `  ${problem}`),
+        '',
+      ].join('\n'),
     );
     return 1;
   }

@@ -12,8 +12,14 @@ import {
   parseConnectBody,
   serveConnection,
   type AgentContext,
+  type ConsentCooldown,
   type RelayRecord,
 } from './agent.js';
+import {
+  CONSENT_COOLDOWN_BASE_MS,
+  CONSENT_COOLDOWN_MAX_MS,
+  CONSENT_DENIAL_MEMORY_MS,
+} from './constants.js';
 import type { HttpRequest } from './http.js';
 
 const ORIGIN = 'https://devbox.example:4170';
@@ -21,6 +27,7 @@ const HOST = '127.0.0.1:47821';
 
 function context(overrides: Partial<AgentContext> = {}) {
   let record: RelayRecord | undefined;
+  let cooldown: ConsentCooldown | undefined;
   const ctx: AgentContext = {
     port: 47821,
     version: '0.1.5',
@@ -31,6 +38,10 @@ function context(overrides: Partial<AgentContext> = {}) {
     readRecord: () => record,
     writeRecord: (next) => {
       record = next;
+    },
+    readConsentCooldown: () => cooldown,
+    writeConsentCooldown: (next) => {
+      cooldown = next;
     },
     ownsProcess: () => true,
     terminate: vi.fn(),
@@ -44,6 +55,7 @@ function context(overrides: Partial<AgentContext> = {}) {
     setRecord: (next: RelayRecord) => {
       record = next;
     },
+    cooldown: () => cooldown,
   };
 }
 
@@ -94,6 +106,8 @@ describe('handleHttpRequest', () => {
     answer(false);
     expect((await first).status).toBe(403);
     expect(held).toBe(false);
+    ctx.now = () =>
+      new Date(Date.parse('2026-09-14T00:00:00Z') + CONSENT_COOLDOWN_BASE_MS);
     ctx.askConsent = vi.fn(async () => {
       throw new Error('dialog failed');
     });
@@ -304,6 +318,113 @@ describe('handleHttpRequest', () => {
       ctx,
     );
     expect(ctx.terminate).not.toHaveBeenCalled();
+  });
+});
+
+describe('consent cooldown after a Deny', () => {
+  const start = Date.parse('2026-09-14T00:00:00Z');
+  const connect = (ctx: AgentContext, origin = ORIGIN) =>
+    handleHttpRequest(req('POST', '/connect', { origin }, connectBody), ctx);
+  const at = (ctx: AgentContext, ms: number) => {
+    ctx.now = () => new Date(start + ms);
+  };
+
+  it('refuses a prompt inside the cooldown without a dialog and asks again after it', async () => {
+    const { ctx, cooldown } = context({ askConsent: vi.fn(async () => false) });
+    expect((await connect(ctx)).status).toBe(403);
+    expect(cooldown()).toEqual({
+      denials: 1,
+      lastDeniedAt: new Date(start).toISOString(),
+      until: new Date(start + CONSENT_COOLDOWN_BASE_MS).toISOString(),
+    });
+
+    at(ctx, CONSENT_COOLDOWN_BASE_MS - 1);
+    const inside = await connect(ctx, 'https://other.example');
+    expect(inside.status).toBe(429);
+    expect(inside.headers['retry-after']).toBe('1');
+    expect(JSON.parse(inside.body)).toMatchObject({
+      ok: false,
+      code: 'consent_cooldown',
+      retryAfterSeconds: 1,
+    });
+    expect(ctx.askConsent).toHaveBeenCalledOnce();
+    expect(ctx.startRelay).not.toHaveBeenCalled();
+
+    at(ctx, CONSENT_COOLDOWN_BASE_MS);
+    ctx.askConsent = vi.fn(async () => true);
+    const after = await connect(ctx);
+    expect(after.status).toBe(202);
+    expect(ctx.askConsent).toHaveBeenCalledOnce();
+    expect(cooldown()).toBeUndefined();
+  });
+
+  it('doubles the cooldown for each consecutive Deny up to the cap', async () => {
+    const { ctx, cooldown } = context({ askConsent: vi.fn(async () => false) });
+    let elapsed = 0;
+    let expected = CONSENT_COOLDOWN_BASE_MS;
+    for (let denial = 1; denial <= 8; denial += 1) {
+      at(ctx, elapsed);
+      expect((await connect(ctx)).status).toBe(403);
+      expect(cooldown()?.denials).toBe(denial);
+      expect(Date.parse(cooldown()!.until) - (start + elapsed)).toBe(expected);
+      elapsed += expected;
+      expected = Math.min(expected * 2, CONSENT_COOLDOWN_MAX_MS);
+    }
+    expect(
+      Date.parse(cooldown()!.until) - Date.parse(cooldown()!.lastDeniedAt),
+    ).toBe(CONSENT_COOLDOWN_MAX_MS);
+  });
+
+  it('forgets denials older than the memory window', async () => {
+    const { ctx, cooldown } = context({ askConsent: vi.fn(async () => false) });
+    expect((await connect(ctx)).status).toBe(403);
+    at(ctx, CONSENT_DENIAL_MEMORY_MS);
+    expect((await connect(ctx)).status).toBe(403);
+    expect(cooldown()?.denials).toBe(1);
+    expect(Date.parse(cooldown()!.until)).toBe(
+      start + CONSENT_DENIAL_MEMORY_MS + CONSENT_COOLDOWN_BASE_MS,
+    );
+  });
+
+  it('ignores a cooldown left ahead of a clock that went back', async () => {
+    const { ctx, cooldown } = context({
+      readConsentCooldown: () => ({
+        denials: 1,
+        lastDeniedAt: new Date(start + 24 * 60 * 60_000).toISOString(),
+        until: new Date(
+          start + 24 * 60 * 60_000 + CONSENT_COOLDOWN_BASE_MS,
+        ).toISOString(),
+      }),
+    });
+    expect((await connect(ctx)).status).toBe(202);
+    expect(ctx.askConsent).toHaveBeenCalledOnce();
+    expect(cooldown()).toBeUndefined();
+  });
+
+  it('does not start a cooldown for a request cancelled before the dialog', async () => {
+    const { ctx, cooldown } = context();
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await handleHttpRequest(
+      req('POST', '/connect', { origin: ORIGIN }, connectBody),
+      ctx,
+      controller.signal,
+    );
+    expect(outcome.status).toBe(409);
+    expect(ctx.askConsent).not.toHaveBeenCalled();
+    expect(cooldown()).toBeUndefined();
+  });
+
+  it('still answers denied when the cooldown cannot be recorded', async () => {
+    const { ctx } = context({
+      askConsent: vi.fn(async () => false),
+      writeConsentCooldown: () => {
+        throw new Error('disk full');
+      },
+    });
+    const outcome = await connect(ctx);
+    expect(outcome.status).toBe(403);
+    expect(JSON.parse(outcome.body).code).toBe('denied');
   });
 });
 
